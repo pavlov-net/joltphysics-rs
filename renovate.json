@@ -1,0 +1,51 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": ["git-submodules", "custom.regex"],
+  "git-submodules": {
+    "enabled": true
+  },
+  "timezone": "America/Los_Angeles",
+  "schedule": ["* 0-8 * * *"],
+  "labels": ["dependencies"],
+  "commitMessagePrefix": "deps:",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Jolt's version after the + in the crates' version, in Cargo.toml and Cargo.lock, which moves with the submodule",
+      "managerFilePatterns": ["/^Cargo\\.toml$/", "/^Cargo\\.lock$/"],
+      "matchStrings": [
+        "\\[workspace\\.package\\]\\n(?:[^\\[\\n].*\\n)*version = \"[^+\"]*\\+(?<currentValue>\\d+\\.\\d+\\.\\d+)\"",
+        "name = \"joltphysics-(?:rs|sys)\"\\nversion = \"[^+\"]*\\+(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "datasourceTemplate": "git-refs",
+      "depNameTemplate": "jrouwe/JoltPhysics",
+      "packageNameTemplate": "https://github.com/jrouwe/JoltPhysics",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "The Jolt release README.md names and links to",
+      "managerFilePatterns": ["/^README\\.md$/"],
+      "matchStrings": [
+        "\\[Jolt Physics (?<currentValue>\\d+\\.\\d+\\.\\d+)\\]\\(https://github\\.com/jrouwe/JoltPhysics/releases/tag/v[^)]+\\)"
+      ],
+      "autoReplaceStringTemplate": "[Jolt Physics {{{newValue}}}](https://github.com/jrouwe/JoltPhysics/releases/tag/v{{{newValue}}})",
+      "datasourceTemplate": "git-refs",
+      "depNameTemplate": "jrouwe/JoltPhysics",
+      "packageNameTemplate": "https://github.com/jrouwe/JoltPhysics",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "The submodule and the versions naming its release land together",
+      "matchPackageNames": ["/^https://github\\.com/jrouwe/JoltPhysics/"],
+      "groupName": "Jolt Physics",
+      "prBodyNotes": [
+        "If the build stops with \"Review <file>.cpp against the selected Jolt version\", update that file's adjustments in `crates/joltphysics-sys/compat.cmake` or `compound.cmake`."
+      ]
+    }
+  ]
+}
