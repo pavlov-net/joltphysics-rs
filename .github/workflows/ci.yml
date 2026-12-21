@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: typos
+      # typos, rustfmt and clippy with the default features.
+      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features
+      - run: cargo clippy --locked --workspace --all-targets --features double-precision,object-layer-u32,debug-renderer,asserts
+      - run: cargo doc --locked --workspace --no-deps --features debug-renderer
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  # The vulkan, dx12 and metal features need shader compilers, so nothing here enables them.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-latest, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Install libclang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+      # The runner's standalone LLVM is too old for Visual Studio's C++ headers.
+      - name: Use Visual Studio's libclang
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+          echo "LIBCLANG_PATH=$vs\VC\Tools\Llvm\x64\bin" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --features double-precision,object-layer-u32,debug-renderer,asserts
+      - run: cargo test --locked --workspace --no-default-features --features cross-platform-deterministic
+      # Builds each crate from its packaged files alone, as crates.io users get them, so a file
+      # missing from an `include` list fails on every platform.
+      - run: cargo package --locked --workspace

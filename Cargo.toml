@@ -1,0 +1,67 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/pavlov-net/joltphysics-rs"
+# Both crates share this version. Jolt's own version follows the `+`, which Cargo ignores when it
+# compares versions. The release-drafter workflow bumps this and the exact version below together.
+version = "0.1.0+5.7.0"
+
+[workspace.dependencies]
+joltphysics-sys = { path = "crates/joltphysics-sys", version = "=0.1.0" }
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+raw_borrows_via_references = "warn"
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+redundant_closure_for_method_calls = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+ref_as_ptr = "warn"
+cast_lossless = "warn"
+clone_on_ref_ptr = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+match_same_arms = "warn"
+redundant_else = "warn"
+unwrap_or_default = "warn"
+nonstandard_macro_braces = "warn"
+lossy_float_literal = "warn"
+if_let_mutex = "deny"
+or_fun_call = "warn"
+large_enum_variant = "warn"
+redundant_clone = "warn"
+trivially_copy_pass_by_ref = "warn"
+todo = "warn"
+manual_bit_width = "warn"
+manual_ilog2 = "warn"
+manual_is_power_of_two = "warn"
+map_unwrap_or = "warn"
+borrow_as_ptr = "warn"
+
+[[workspace.metadata.prek.repos]]
+repo = "local"
+hooks = [
+    { id = "typos", name = "typos", entry = "typos --force-exclude", language = "system", types = ["text"] },
+    { id = "cargo-fmt", name = "cargo fmt", entry = "cargo fmt --all --check", language = "system", types = ["rust"], pass_filenames = false },
+    { id = "cargo-clippy", name = "cargo clippy", entry = "cargo clippy --workspace --all-targets --locked --config 'build.warnings=\"deny\"'", language = "system", files = '\.(rs|hpp|cpp|cmake)$|CMakeLists\.txt$|(Cargo|clippy)\.toml$|Cargo\.lock$', pass_filenames = false },
+]

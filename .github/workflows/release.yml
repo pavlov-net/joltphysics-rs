@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    name: Verify tag matches crate versions
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      # The tag can be edited in the release form, so check it against every crate before
+      # publishing. Tags leave out Jolt's version after the `+`.
+      - name: Compare tag to crate versions
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          expected="${TAG#v}"
+          mismatched=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r --arg v "$expected" '.packages[] | select((.version | split("+")[0]) != $v) | "\(.name) \(.version)"')
+          if [ -n "$mismatched" ]; then
+            echo "::error::Release tag ${TAG} does not match these crate versions:"
+            echo "$mismatched"
+            exit 1
+          fi
+          echo "Crates are at ${expected}"
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: verify-version
+    # Only runs from a `v*.*.*` tag may use this environment. Set the tag rule in the repo
+    # settings, and the same environment name on each crate's Trusted Publisher entry on crates.io.
+    environment: crates-io
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # joltphysics-sys packages Jolt's files from the submodule.
+          submodules: true
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      # `cargo publish` builds each packaged crate.
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+
+      # New crates' first versions are published by hand, before crates.io accepts Trusted
+      # Publishing for them, and a rerun may find some crates uploaded already.
+      - name: List the crates not yet on crates.io
+        id: unpublished
+        run: |
+          set -o pipefail
+          crates=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r '.packages[] | "\(.name) \(.version)"')
+          packages=""
+          while read -r name version; do
+            # The sparse index's path for the name, such as jo/lt/joltphysics-rs.
+            status=$(curl -sS --retry 3 -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")
+            if [ "$status" != 200 ] && [ "$status" != 404 ]; then
+              echo "::error::index.crates.io answered ${status} for ${name}"
+              exit 1
+            fi
+            # crates.io treats versions that differ only after the `+` as the same version.
+            uploaded=""
+            if [ "$status" = 200 ]; then
+              uploaded=$(jq -r --arg v "${version%%+*}" 'select((.vers | split("+")[0]) == $v) | .vers' index.json)
+            fi
+            if [ "$uploaded" = "$version" ]; then
+              echo "${name} ${version} is already on crates.io"
+            elif [ -n "$uploaded" ]; then
+              echo "::error::crates.io has ${name} ${uploaded}, so ${version} needs a new version number"
+              exit 1
+            else
+              packages+=" -p ${name}"
+            fi
+          done <<< "$crates"
+          rm -f index.json
+          echo "packages=${packages}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io
+        if: steps.unpublished.outputs.packages != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # Publishes the crates that aren't uploaded yet, in dependency order.
+      - name: Publish the crates
+        if: steps.unpublished.outputs.packages != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PACKAGES: ${{ steps.unpublished.outputs.packages }}
+        # PACKAGES is unquoted so it splits into `-p` arguments.
+        run: cargo publish --locked $PACKAGES

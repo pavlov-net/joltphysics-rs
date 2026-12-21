@@ -1,0 +1,37 @@
+[package]
+name = "joltphysics-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust bindings and a safe API for Jolt Physics"
+readme = "../../README.md"
+keywords = ["physics", "jolt", "collision", "gamedev", "simulation"]
+categories = ["game-development", "simulation", "api-bindings"]
+include = ["/build.rs", "/src/", "/examples/", "/tests/", "/LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+features = ["debug-renderer"]
+
+[lints]
+workspace = true
+
+[lib]
+name = "jolt"
+
+[features]
+default = ["glam"]
+double-precision = ["joltphysics-sys/double-precision"]
+glam = ["dep:glam"]
+asserts = ["joltphysics-sys/asserts"]
+debug-renderer = ["joltphysics-sys/debug-renderer"]
+object-layer-u32 = ["joltphysics-sys/object-layer-u32"]
+cross-platform-deterministic = ["joltphysics-sys/cross-platform-deterministic"]
+vulkan = ["joltphysics-sys/vulkan"]
+dx12 = ["joltphysics-sys/dx12"]
+metal = ["joltphysics-sys/metal"]
+
+[dependencies]
+glam = { version = "0.34.4", optional = true, default-features = false, features = ["std", "f64"] }
+joltphysics-sys.workspace = true

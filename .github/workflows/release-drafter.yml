@@ -1,0 +1,90 @@
+name: Release Drafter
+
+# Both crates share one version (`workspace.package.version`)
+# and are released together.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# One run at a time, so a queued run sees the previous run's version-bump commit.
+concurrency:
+  group: release-drafter
+  cancel-in-progress: false
+
+jobs:
+  release-drafter:
+    name: Release Drafter
+    runs-on: ubuntu-26.04
+    environment: release-drafter
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.ref }}
+
+      # Release Drafter counts from 0.0.0 until a release is published, so the first draft takes
+      # Cargo.toml's version instead.
+      - name: Find the first version
+        id: first
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if [ -z "$released" ]; then
+            echo "version=$(sed -n 's/^version = "\([^+"]*\).*"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: release-drafter/release-drafter@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
+        id: drafter
+        with:
+          version: ${{ steps.first.outputs.version }}
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      - name: Bump version
+        id: bump
+        env:
+          VERSION: ${{ steps.drafter.outputs.resolved_version }}
+        # Runs only when the resolved version is higher than the workspace's, and keeps Jolt's
+        # version after the `+`. joltphysics-rs requires that exact joltphysics-sys, so that moves too.
+        # `cargo update --workspace` changes only the workspace's own entries in Cargo.lock.
+        # release.yml still rejects a tag that doesn't match the crates.
+        run: |
+          current=$(sed -n 's/^version = "\([^+"]*\).*"/\1/p' Cargo.toml)
+          if [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n1)" = "$current" ]; then
+            echo "Workspace is at $current; resolved $VERSION is not higher, not bumping."
+          else
+            sed -i -e "s/^version = \"[^+\"]*/version = \"$VERSION/" \
+              -e "s/version = \"=[^\"]*\"/version = \"=$VERSION\"/" Cargo.toml
+            cargo update --workspace --quiet
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.bump.outputs.bumped
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_DRAFTER_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_DRAFTER_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Commit the version
+        if: steps.bump.outputs.bumped
+        env:
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ steps.drafter.outputs.resolved_version }}
+        run: |
+          git config --global user.name "pavlov-net-release-drafter[bot]"
+          git config --global user.email "349057244+pavlov-net-release-drafter[bot]@users.noreply.github.com"
+          git add -- Cargo.toml Cargo.lock
+          git commit -m "Bump version to $VERSION [skip ci]"
+          # The app token bypasses the default-branch ruleset; hand it to git only for this push.
+          git -c credential.helper= -c credential.https://github.com.helper= \
+              -c credential.helper='!f() { echo username=x-access-token; echo "password=$PUSH_TOKEN"; }; f' push

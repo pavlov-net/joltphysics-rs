@@ -1,0 +1,45 @@
+[package]
+name = "joltphysics-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raw Rust bindings to the Jolt Physics C++ library, built from source."
+readme = "README.md"
+keywords = ["physics", "jolt", "collision", "ffi"]
+categories = ["external-ffi-bindings", "game-development", "simulation"]
+include = [
+    "/build.rs",
+    "/generate/",
+    "/CMakeLists.txt",
+    "/*.cmake",
+    "/src/",
+    # The submodule's library sources, its build files and its license.
+    "/vendor/JoltPhysics/Build/CMakeLists.txt",
+    "/vendor/JoltPhysics/Build/Config.cmake.in",
+    "/vendor/JoltPhysics/Jolt/",
+    "/vendor/JoltPhysics/LICENSE",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/THIRD_PARTY_LICENSES.md",
+]
+links = "Jolt"
+build = "build.rs"
+
+[features]
+double-precision = []
+asserts = []
+debug-renderer = []
+object-layer-u32 = []
+cross-platform-deterministic = []
+vulkan = []
+dx12 = []
+metal = []
+
+[build-dependencies]
+clang = { version = "2.1.0", features = ["runtime", "clang_10_0"] }
+cmake = "0.1.58"
+
+[lints]
+workspace = true

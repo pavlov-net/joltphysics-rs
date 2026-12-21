@@ -1,0 +1,4 @@
+[submodule "JoltPhysics"]
+	path = crates/joltphysics-sys/vendor/JoltPhysics
+	url = https://github.com/jrouwe/JoltPhysics.git
+	shallow = true

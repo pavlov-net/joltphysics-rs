@@ -1,0 +1,2 @@
+# The API is not published yet, so lints also judge public items.
+avoid-breaking-exported-api = false
