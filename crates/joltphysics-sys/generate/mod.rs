@@ -129,6 +129,7 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
         &Abi::void(),
         "install_handlers()",
     );
+    g.protected();
     for n in tu.get_entity().get_children() {
         if n.get_kind() == K::Namespace && n.get_name().as_deref() == Some("JPH") {
             g.scan(n, "JPH");
@@ -197,9 +198,9 @@ mod containers;
 mod debug;
 mod emit;
 mod inherited;
-mod listeners;
 mod queries;
 mod streams;
+mod subclasses;
 mod types;
 mod values;
 mod views;
@@ -207,7 +208,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
-use types::{Abi, cpp_name, ident, scalar};
+use types::{Abi, PROTECTED, cpp_name, ident, scalar};
 
 #[derive(Default)]
 struct Generator<'tu> {
@@ -232,11 +233,14 @@ struct Generator<'tu> {
 
 impl<'tu> Generator<'tu> {
     fn scan(&mut self, e: Entity<'tu>, scope: &str) {
-        for c in e.get_children().into_iter().filter(|c| public(*c)) {
+        for c in e.get_children() {
             let Some(name) = c.get_name().filter(|n| !n.is_empty()) else {
                 continue;
             };
             let q = format!("{scope}::{name}");
+            if !public(c) && !PROTECTED.contains(&q.as_str()) {
+                continue;
+            }
             match c.get_kind() {
                 K::Namespace => self.scan(c, &q),
                 K::ClassDecl | K::StructDecl

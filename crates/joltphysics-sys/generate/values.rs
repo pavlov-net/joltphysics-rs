@@ -75,6 +75,7 @@ fn lanes(cpp: &str) -> Option<(&'static str, usize)> {
         "Vec3" | "Float3" => ("float", 3),
         "Vec4" | "Quat" | "Float4" => ("float", 4),
         "Mat44" => ("float", 16),
+        "UVec4" => ("uint32_t", 4),
         "DVec3" | "Double3" => ("double", 3),
         "DMat44" => ("double", 16),
         _ => return None,
@@ -84,19 +85,51 @@ fn lanes(cpp: &str) -> Option<(&'static str, usize)> {
 /// The plain form of a Jolt math type.
 pub(crate) fn math(cpp: &str) -> Option<Value> {
     let (lane, n) = lanes(cpp)?;
-    Some(if lane == "float" {
-        Value::plain(Abi::new(lane, "f32"), 4).array(n)
-    } else {
-        Value::plain(Abi::new(lane, "f64"), 8).array(n)
-    })
+    let (rs, size) = match lane {
+        "float" => ("f32", 4),
+        "uint32_t" => ("u32", 4),
+        _ => ("f64", 8),
+    };
+    Some(Value::plain(Abi::new(lane, rs), size).array(n))
 }
 
-pub(crate) fn is_math(cpp: &str) -> bool {
-    lanes(cpp).is_some()
+/// The plain form of a class that wraps an integer.
+pub(crate) fn id(cpp: &str) -> Option<Value> {
+    let (abi, size) = match cpp {
+        "JPH::BodyID" | "JPH::SubShapeID" | "JPH::CharacterID" => (Abi::id(), 4),
+        "JPH::BroadPhaseLayer" => (Abi::new("uint8_t", "u8"), 1),
+        _ => return None,
+    };
+    Some(Value::plain(abi, size))
 }
 
-pub(crate) fn is_id(cpp: &str) -> bool {
-    matches!(cpp, "JPH::BodyID" | "JPH::SubShapeID")
+/// The plain form of a math type or ID. Rust never sees native ones.
+pub(crate) fn primitive(cpp: &str) -> Option<Value> {
+    id(cpp).or_else(|| math(cpp))
+}
+
+/// What a parameter passes by value or reference, and whether it is constant.
+fn passed(t: clang::Type<'_>) -> Option<(clang::Type<'_>, bool)> {
+    let t = t.get_canonical_type();
+    let (inner, constant) = match t.get_kind() {
+        T::Record => (t, true),
+        T::LValueReference => {
+            let inner = t.get_pointee_type().unwrap().get_canonical_type();
+            (inner, inner.is_const_qualified())
+        }
+        _ => return None,
+    };
+    (inner.get_kind() == T::Record).then_some((inner, constant))
+}
+
+/// The object that a `Ref` or `RefConst` points to, and whether it is constant.
+pub(crate) fn pointee(t: clang::Type<'_>) -> Option<(clang::Type<'_>, bool)> {
+    let constant = match cpp_name(t).split_once('<')?.0 {
+        "JPH::Ref" => false,
+        "JPH::RefConst" => true,
+        _ => return None,
+    };
+    Some((t.get_template_argument_types()?[0]?, constant))
 }
 
 fn default_constructible(class: Entity) -> bool {
@@ -130,15 +163,7 @@ impl<'tu> Generator<'tu> {
         let cpp = cpp_name(t);
         match t.get_kind() {
             T::ConstantArray => Some(self.value(t.get_element_type()?)?.array(t.get_size()?)),
-            T::Record => {
-                if is_id(&cpp) {
-                    return Some(Value::plain(Abi::id(), 4));
-                }
-                if let Some(value) = math(&cpp) {
-                    return Some(value);
-                }
-                self.record(t, &cpp)
-            }
+            T::Record => primitive(&cpp).or_else(|| self.record(t, &cpp)),
             T::Void => None,
             T::Enum => {
                 let abi = self.ty(t).ok()?;
@@ -337,35 +362,45 @@ impl<'tu> Generator<'tu> {
         name: &str,
         usage: Use,
     ) -> Option<(Abi, String)> {
-        let t = t.get_canonical_type();
-        let (inner, constant) = match t.get_kind() {
-            T::Record => (t, true),
-            T::LValueReference => {
-                let inner = t.get_pointee_type().unwrap();
-                (inner, inner.is_const_qualified())
-            }
-            _ => return None,
-        };
-        if inner.get_kind() != T::Record {
-            return None;
-        }
+        let (inner, constant) = passed(t)?;
         let cpp = cpp_name(inner);
-        if is_id(&cpp) {
-            return constant.then(|| (Abi::id(), format!("load<{cpp}>({name})")));
-        }
-        if !is_math(&cpp) && (usage.borrowed || !constant) {
+        if primitive(&cpp).is_none() && (usage.borrowed || !constant) {
             return None;
         }
-        let value = self.value(inner).filter(|v| v.complete && v.default)?;
+        if let Some((object, constant)) = pointee(inner) {
+            let abi = self.ty(object).ok()?.ptr(constant);
+            return Some((abi, format!("{cpp}({name})")));
+        }
         let wrapper = match (constant, usage.written) {
             (true, _) => "load",
             (false, true) => "out",
             (false, false) => "in_out",
         };
-        Some((
-            value.abi.ptr(constant),
-            format!("{wrapper}<{cpp}>(*{name})"),
-        ))
+        let value = self.value(inner).filter(|v| v.complete && v.default)?;
+        Some(if constant && value.is_scalar() {
+            (value.abi, format!("{wrapper}<{cpp}>({name})"))
+        } else {
+            (
+                value.abi.ptr(constant),
+                format!("{wrapper}<{cpp}>(*{name})"),
+            )
+        })
+    }
+
+    /// The expression that lends a native parameter to a callback, in the form that
+    /// [`Self::plain_param`] takes. None unless it is a math type or ID.
+    pub(crate) fn lent_param(t: clang::Type<'tu>, name: &str) -> Option<String> {
+        let (inner, constant) = passed(t)?;
+        let cpp = cpp_name(inner);
+        let value = primitive(&cpp)?;
+        let plain = &value.abi.cpp;
+        Some(if !constant {
+            format!("LentBack<{cpp}, {plain}>({name})")
+        } else if value.is_scalar() {
+            format!("store<{plain}>({name})")
+        } else {
+            format!("Lent<{plain}>({name})")
+        })
     }
 
     /// The plain form of a value that a function returns, or of a math type or ID that it lends.
@@ -373,8 +408,7 @@ impl<'tu> Generator<'tu> {
         let mut t = t.get_canonical_type();
         if t.get_kind() == T::LValueReference {
             t = t.get_pointee_type().unwrap().get_canonical_type();
-            let cpp = cpp_name(t);
-            if !t.is_const_qualified() || !(is_math(&cpp) || is_id(&cpp)) {
+            if !t.is_const_qualified() || primitive(&cpp_name(t)).is_none() {
                 return None;
             }
         }

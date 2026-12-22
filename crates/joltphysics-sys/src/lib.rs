@@ -8,6 +8,7 @@ use std::ptr::NonNull;
     non_snake_case,
     non_upper_case_globals,
     clippy::trivially_copy_pass_by_ref,
+    clippy::type_complexity,
     clippy::undocumented_unsafe_blocks,
     clippy::upper_case_acronyms,
     rustdoc::bare_urls,

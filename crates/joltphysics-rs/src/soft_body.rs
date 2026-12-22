@@ -2,7 +2,7 @@
 
 use crate::{
     Activation, BodyId, Error, ObjectLayer, Position, Real, Rotation, Vector, World,
-    math::{nonnegative, to_array, to_position, to_rotation, to_vector},
+    math::{cross, delta, dot, nonnegative, to_array, to_position, to_rotation, to_vector},
     sys::*,
     world::{MOVING, check_material, checked_position, checked_rotation, checked_vector},
 };
@@ -334,18 +334,6 @@ impl World {
             Some(read(std::slice::from_raw_parts(data, count)))
         }
     }
-}
-
-fn delta(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|n| a[n] - b[n])
-}
-
-fn cross([x, y, z]: [f32; 3], [u, v, w]: [f32; 3]) -> [f32; 3] {
-    [y * w - z * v, z * u - x * w, x * v - y * u]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn check_length(v: [f32; 3]) -> Result<(), Error> {

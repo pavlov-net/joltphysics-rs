@@ -119,6 +119,39 @@ fn a_six_dof_joint_moves_only_along_its_free_axis() -> Result<(), Error> {
 }
 
 #[test]
+fn an_acceleration_spring_moves_any_mass_alike() -> Result<(), Error> {
+    let displacement = |mass: f32, spring| {
+        let mut world = weightless()?;
+        let mut settings = BodySettings::new([0.; 3], Motion::Dynamic);
+        settings.mass = Some(mass);
+        let body = world.add_body(&Shape::cuboid([0.5; 3])?, settings)?;
+        let slider = world.add_joint(&body, None, Joint::slider([1., 0., 0.], -1e-6, 1e-6))?;
+        world.set_joint_limit_spring(&slider, JointAxis::Main, spring)?;
+        world.set_linear_velocity(&body, [1., 0., 0.])?;
+        run(&mut world, 10)?;
+        Ok::<_, Error>(world.position(&body)[0])
+    };
+    let per_mass = |mass| {
+        let spring = Spring::Acceleration {
+            stiffness: 50.,
+            damping: 1.,
+        };
+        displacement(mass, spring)
+    };
+    let light = per_mass(1.)?;
+    assert!(light > 0.05 && light < 0.15, "{light}");
+    assert!((light - per_mass(20.)?).abs() < 1e-4);
+    // The same constants for a whole kilogram.
+    let whole = Spring::Stiffness {
+        stiffness: 50.,
+        damping: 1.,
+    };
+    assert!((light - displacement(1., whole)?).abs() < 1e-4);
+    assert!((light - displacement(20., whole)?).abs() > 0.01);
+    Ok(())
+}
+
+#[test]
 fn a_swing_twist_motor_reaches_its_target_rotation() -> Result<(), Error> {
     let mut world = weightless()?;
     let base = world.add_box([0.; 3], [0.5; 3], Motion::Static)?;

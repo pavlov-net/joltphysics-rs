@@ -2,7 +2,7 @@
 
 use jolt::{
     Activation, BodySettings, CompoundPart, Contact, ContactListener, ContactSettings, Error,
-    Motion, MotionQuality, Real, RemovedContact, Shape, World, WorldSettings,
+    Inertia, Motion, MotionQuality, Real, RemovedContact, Shape, World, WorldSettings,
 };
 
 const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -225,5 +225,54 @@ fn bodies_without_motion_properties_accept_sensor_changes() -> Result<(), Error>
         world.set_motion(&body, Motion::Dynamic, Activation::Activate),
         Err(Error::InvalidMotion)
     ));
+    Ok(())
+}
+
+#[test]
+fn an_explicit_inertia_turns_with_its_principal_axes() -> Result<(), Error> {
+    let mut world = World::new();
+    let shape = Shape::cuboid([0.5; 3])?;
+    let spin = |world: &mut World, settings, axis: usize| {
+        let body = world.add_body(&shape, settings)?;
+        let mut impulse = [0.; 3];
+        impulse[axis] = 1.;
+        world.add_angular_impulse(&body, impulse)?;
+        world.add_impulse(&body, [1., 0., 0.])?;
+        let speeds = (
+            world.angular_velocity(&body)[axis],
+            world.linear_velocity(&body)[0],
+        );
+        world.remove(&body);
+        Ok::<_, Error>(speeds)
+    };
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+    let mut settings = BodySettings::new([0.; 3], Motion::Dynamic);
+    settings.inertia = Some(Inertia::new([1., 2., 4.], IDENTITY));
+    for (axis, speed) in [1., 0.5, 0.25].into_iter().enumerate() {
+        let (angular, linear) = spin(&mut world, settings, axis)?;
+        assert!(close(angular, speed), "{angular}");
+        // The mass still comes from the shape, at 1000 kg per cubic meter.
+        assert!(close(linear, 1e-3), "{linear}");
+    }
+
+    // A quarter turn around Z swaps the first two axes.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    settings.inertia = Some(Inertia::new([1., 2., 4.], [0., 0., half, half]));
+    settings.mass = Some(2.);
+    for (axis, speed) in [0.5, 1., 0.25].into_iter().enumerate() {
+        let (angular, linear) = spin(&mut world, settings, axis)?;
+        assert!(close(angular, speed), "{angular}");
+        assert!(close(linear, 0.5), "{linear}");
+    }
+
+    for moments in [[1., 0., 1.], [-1., 1., 1.], [f32::NAN, 1., 1.], [1e-7; 3]] {
+        settings.inertia = Some(Inertia::new(moments, IDENTITY));
+        assert_eq!(
+            world.add_body(&shape, settings),
+            Err(Error::InvalidValue),
+            "{moments:?}"
+        );
+    }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! World settings, body identity and stepping.
 
-use jolt::{Activation, BodySettings, Error, Motion, Shape, World, WorldSettings};
+use jolt::{Activation, BodySettings, Error, Motion, Shape, Workers, World, WorldSettings};
 
 #[test]
 fn removed_handles_stay_invalid_when_the_native_sequence_wraps() {
@@ -110,7 +110,7 @@ fn parallel_queries_observe_layer_filters_and_dormant_pose_updates() {
 fn worker_pool_obeys_the_pair_table_and_rejects_substep_overflow() {
     let mut world = World::with_settings(WorldSettings {
         max_bodies: 32,
-        worker_threads: 2,
+        workers: Workers::Threads(2),
         broad_phase_layers: vec![0, 1, 0],
         collision_pairs: vec![(2, 1)],
         ..Default::default()

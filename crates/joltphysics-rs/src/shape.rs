@@ -4,7 +4,7 @@ use crate::{
     world,
 };
 use std::{
-    ffi::CStr,
+    ffi::{CStr, c_char, c_void},
     fmt, ptr,
     sync::{Arc, OnceLock},
 };
@@ -46,8 +46,8 @@ pub struct Shape(Arc<ShapeHandle>);
 // directly allows leaked clones to wrap the reference count.
 struct ShapeHandle {
     native: Owned<sys::Shape>,
-    // Computing a compound's mass visits every part. Shapes are immutable, so check it once.
-    movable_mass: OnceLock<bool>,
+    // Computing a compound's mass visits every part. Shapes are immutable, so do it once.
+    mass: OnceLock<f32>,
 }
 
 // SAFETY: RefTarget uses atomic reference counts. Every shape constructed here is immutable after
@@ -88,6 +88,106 @@ impl<'a> CompoundPart<'a> {
     }
 }
 
+/// The materials that a mesh can hold.
+const MAX_MESH_MATERIALS: usize = 1 << 5;
+
+/// A name whose address tells our materials from any others.
+static MATERIAL_NAME: &CStr = c"material";
+
+unsafe extern "C" fn material_name(_: *mut c_void) -> *const c_char {
+    MATERIAL_NAME.as_ptr()
+}
+
+/// The native material for a number, which it keeps in place of a pointer to user data.
+fn new_material(material: u32) -> Owned<PhysicsMaterial> {
+    crate::initialize();
+    // SAFETY: The callback doesn't use the user data, and Jolt copies the table.
+    unsafe {
+        PhysicsMaterial_from_callbacks(
+            ptr::without_provenance_mut(material as usize),
+            &PhysicsMaterialCallbacks {
+                GetDebugName: Some(material_name),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// The material of a sub-shape.
+///
+/// # Safety
+/// Pass a live shape and the ID of one of its sub-shapes.
+pub(crate) unsafe fn material(shape: *const sys::Shape, sub_shape: u32) -> Option<u32> {
+    // SAFETY: The caller supplies a valid shape and ID. Only `new_material` creates materials with
+    // this name.
+    unsafe {
+        let material = Shape_GetMaterial(shape, sub_shape);
+        ptr::eq(
+            PhysicsMaterial_GetDebugName(material),
+            MATERIAL_NAME.as_ptr(),
+        )
+        .then(|| PhysicsMaterial_callback_data(material).addr() as u32)
+    }
+}
+
+/// A shape and the ones inside it, up to the first that isn't scaled, moved or offset.
+///
+/// # Safety
+/// Pass a shape that outlives the iterator.
+pub(crate) unsafe fn unwrap(shape: *const sys::Shape) -> impl Iterator<Item = *const sys::Shape> {
+    // SAFETY: Each shape owns its inner shape, and its type allows the downcast.
+    std::iter::successors(Some(shape), |&shape| unsafe {
+        (Shape_GetType(shape) == EShapeType::Decorated).then(|| {
+            DecoratedShape_GetInnerShape(DecoratedShape_from_Shape(shape.cast_mut()).cast_const())
+        })
+    })
+}
+
+/// The outermost compound of a shape.
+///
+/// # Safety
+/// Pass a live shape.
+pub(crate) unsafe fn compound(shape: *const sys::Shape) -> Option<*const CompoundShape> {
+    // SAFETY: The caller supplies a live shape. Its type allows the downcast.
+    unsafe {
+        let inner = unwrap(shape).last()?;
+        (Shape_GetType(inner) == EShapeType::Compound)
+            .then(|| CompoundShape_from_Shape(inner.cast_mut()).cast_const())
+    }
+}
+
+/// The part of the outermost compound that holds a sub-shape.
+///
+/// # Safety
+/// Pass a live shape.
+pub(crate) unsafe fn part(shape: *const sys::Shape, sub_shape: u32) -> Option<u32> {
+    // SAFETY: The caller supplies a live shape.
+    unsafe { part_of(compound(shape)?, sub_shape) }
+}
+
+/// The part of a compound that holds a sub-shape.
+///
+/// # Safety
+/// Pass a live compound.
+pub(crate) unsafe fn part_of(compound: *const CompoundShape, sub_shape: u32) -> Option<u32> {
+    // SAFETY: The caller supplies a live compound. Jolt checks the ID before it looks up the part.
+    unsafe {
+        CompoundShape_IsSubShapeIDValid(compound, sub_shape).then(|| {
+            let mut rest = 0;
+            CompoundShape_GetSubShapeIndexFromID(compound, sub_shape, &raw mut rest)
+        })
+    }
+}
+
+/// The offset from the origin of a shape to its center of mass.
+///
+/// # Safety
+/// Pass a live shape.
+pub(crate) unsafe fn center_of_mass(shape: *const sys::Shape) -> [f32; 3] {
+    // SAFETY: The caller supplies a live shape.
+    crate::math::read(|v| unsafe { Shape_GetCenterOfMass_into(shape, v) })
+}
+
 /// Controls Jolt's per-block compression of height samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeightFieldOptions {
@@ -123,7 +223,7 @@ impl Shape {
             Shape_AddRef(shape);
             Self(Arc::new(ShapeHandle {
                 native: Owned::from_raw(shape),
-                movable_mass: OnceLock::new(),
+                mass: OnceLock::new(),
             }))
         }
     }
@@ -147,9 +247,7 @@ impl Shape {
             }
             assert!(Result_Ref_Shape_IsValid(result.as_ptr()));
             // The result and the settings own references that expire on return.
-            Ok(Self::retain(Ref_Shape_GetPtr(Result_Ref_Shape_Get(
-                result.as_ptr(),
-            ))))
+            Ok(Self::retain(Result_Ref_Shape_Get(result.as_ptr())))
         }
     }
 
@@ -164,15 +262,48 @@ impl Shape {
         unsafe { Shape_MustBeStatic(self.as_raw()) }
     }
 
-    /// Kinematic and dynamic bodies need a positive mass with a finite inverse.
-    pub(crate) fn check_mass(&self) -> Result<(), Error> {
+    /// Gives a convex shape or a plane a material, which contacts report. The number is your own,
+    /// such as an index into a table of friction values. Fails if other handles or shapes share
+    /// this one.
+    pub fn with_material(mut self, material: u32) -> Result<Self, ShapeError> {
+        let shape = self.0.native.as_ptr();
+        // SAFETY: Nothing else refers to the shape, so it isn't published yet. It retains the
+        // material, and its type allows the downcasts.
+        unsafe {
+            if Arc::get_mut(&mut self.0).is_none() || Shape_GetRefCount(shape) != 1 {
+                return Err(InvalidInput("a shared shape can't change its material"));
+            }
+            let material = new_material(material);
+            match Shape_GetType(shape) {
+                EShapeType::Convex => {
+                    ConvexShape_SetMaterial(ConvexShape_from_Shape(shape), material.as_ptr());
+                }
+                EShapeType::Plane => {
+                    PlaneShape_SetMaterial(PlaneShape_from_Shape(shape), material.as_ptr());
+                }
+                _ => {
+                    return Err(InvalidInput(
+                        "only convex shapes and planes have a single material",
+                    ));
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Kilograms, from the density of the shape. Zero if it has no volume.
+    pub(crate) fn mass(&self) -> f32 {
         // SAFETY: The handle keeps the shape alive.
-        let valid = *self.0.movable_mass.get_or_init(|| unsafe {
+        *self.0.mass.get_or_init(|| unsafe {
             let mut mass = MassPropertiesData::defaults();
             Shape_GetMassProperties_into(self.as_raw(), &raw mut mass);
-            crate::math::invertible(mass.mMass)
-        });
-        if valid {
+            mass.mMass
+        })
+    }
+
+    /// Kinematic and dynamic bodies need a positive mass with a finite inverse.
+    pub(crate) fn check_mass(&self) -> Result<(), Error> {
+        if crate::math::invertible(self.mass()) {
             Ok(())
         } else {
             Err(Error::InvalidShape)
@@ -182,9 +313,7 @@ impl Shape {
     /// The local offset from the shape origin to its center of mass.
     pub fn center_of_mass(&self) -> crate::Vector {
         // SAFETY: The handle keeps the shape alive.
-        crate::math::to_vector(crate::math::read(|v| unsafe {
-            Shape_GetCenterOfMass_into(self.as_raw(), v);
-        }))
+        crate::math::to_vector(unsafe { center_of_mass(self.as_raw()) })
     }
 
     /// Applies the supplied scale exactly, including reflections where supported.
@@ -520,6 +649,28 @@ impl Shape {
         vertices: &[P],
         triangles: &[[u32; 3]],
     ) -> Result<Self, ShapeError> {
+        Self::build_mesh(vertices, triangles, &[])
+    }
+
+    /// As with `mesh`, with a material for each triangle, which contacts report. The numbers are
+    /// your own, as in [`Self::with_material`]. A mesh can hold 32 different ones.
+    pub fn mesh_with_materials<P: Copy + Into<[f32; 3]>>(
+        vertices: &[P],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+    ) -> Result<Self, ShapeError> {
+        if materials.len() != triangles.len() {
+            return Err(InvalidInput("expected a material for each triangle"));
+        }
+        Self::build_mesh(vertices, triangles, materials)
+    }
+
+    /// The materials can be empty.
+    fn build_mesh<P: Copy + Into<[f32; 3]>>(
+        vertices: &[P],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+    ) -> Result<Self, ShapeError> {
         if vertices.len() > i32::MAX as usize || triangles.len() > u32::MAX as usize / 3 {
             return Err(InvalidInput("mesh exceeds Jolt's index range"));
         }
@@ -531,9 +682,18 @@ impl Shape {
         {
             return Err(InvalidInput("triangle references a missing vertex"));
         }
+        let mut distinct = Vec::new();
+        for &material in materials {
+            if !distinct.contains(&material) {
+                if distinct.len() == MAX_MESH_MATERIALS {
+                    return Err(InvalidInput("mesh has more than 32 materials"));
+                }
+                distinct.push(material);
+            }
+        }
         crate::initialize();
-        // SAFETY: The settings own both arrays and outlive their use. Every index was checked
-        // above.
+        // SAFETY: The settings own the arrays and outlive their use. They retain the materials.
+        // Every index was checked above.
         unsafe {
             let settings = MeshShapeSettings_new();
             let points = MeshShapeSettings_mTriangleVertices(settings.as_ptr());
@@ -542,10 +702,20 @@ impl Shape {
                 let [x, y, z] = finite(vertex.into())?;
                 Array_Float3_emplace_f32_f32_f32(points, x, y, z);
             }
+            for &material in &distinct {
+                Array_RefConst_PhysicsMaterial_push(
+                    MeshShapeSettings_mMaterials(settings.as_ptr()),
+                    new_material(material).as_ptr(),
+                );
+            }
             let faces = MeshShapeSettings_mIndexedTriangles(settings.as_ptr());
             Array_IndexedTriangle_reserve(faces, triangles.len());
-            for &[a, b, c] in triangles {
-                Array_IndexedTriangle_emplace(faces, a, b, c, 0, 0);
+            for (i, &[a, b, c]) in triangles.iter().enumerate() {
+                let material = materials
+                    .get(i)
+                    .and_then(|material| distinct.iter().position(|m| m == material))
+                    .unwrap_or(0);
+                Array_IndexedTriangle_emplace(faces, a, b, c, material as u32, 0);
             }
             MeshShapeSettings_Sanitize(settings.as_ptr());
             Self::created(MeshShapeSettings_Create(settings.as_ptr()))
@@ -554,6 +724,9 @@ impl Shape {
 
     /// An immutable compound. Its parts keep their relative positions and rotations.
     /// The compound owns its children independently of the input handles.
+    ///
+    /// A single part doesn't need a compound, so the result is just that part, moved and rotated.
+    /// See [`World::part`](crate::World::part) for which part a query hit.
     pub fn compound(parts: &[CompoundPart<'_>]) -> Result<Self, ShapeError> {
         // Jolt returns the original shape for one untransformed child.
         if let [part] = parts

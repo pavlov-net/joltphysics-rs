@@ -26,6 +26,14 @@ pub enum Spring {
         /// Newton seconds per meter, or newton meter seconds per radian.
         damping: f32,
     },
+    /// Spring constants per unit of the mass or inertia that the joint moves. Also behaves the same
+    /// for any mass. Physics formats call this acceleration mode.
+    Acceleration {
+        /// Meters per second squared for each meter, or radians per second squared for each radian.
+        stiffness: f32,
+        /// Meters per second squared for each meter per second, or the same in radians.
+        damping: f32,
+    },
 }
 
 impl Spring {
@@ -43,6 +51,11 @@ impl Spring {
             Self::Stiffness { stiffness, damping } => {
                 (ESpringMode::StiffnessAndDamping, stiffness, damping)
             }
+            Self::Acceleration { stiffness, damping } => (
+                ESpringMode::MassNormalizedStiffnessAndDamping,
+                stiffness,
+                damping,
+            ),
         };
         if !nonnegative(value) || !nonnegative(damping) {
             return Err(Error::InvalidValue);

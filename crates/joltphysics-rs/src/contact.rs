@@ -1,16 +1,15 @@
 use crate::{
     Error, Position, Real, Vector, World,
-    math::{NativePosition, nonnegative, read, to_position, to_vector},
-    sys,
+    callbacks::Panics,
+    math::{nonnegative, read, to_position, to_vector},
+    shape, sys,
     world::{Recheck, check_material, checked_vector},
 };
 use std::{
-    any::Any,
     ffi::c_void,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -77,10 +76,37 @@ pub struct Contact<'a> {
     pub normal: Vector,
     /// Meters of overlap.
     pub penetration_depth: f32,
+    bodies: [*const sys::Body; 2],
     manifold: &'a sys::ContactManifold,
 }
 
 impl Contact<'_> {
+    /// The materials that touch, on the first and second bodies. None for shapes without one. Turn
+    /// off [`crate::BodySettings::merge_contacts`] to get a contact for each material.
+    pub fn materials(&self) -> [Option<u32>; 2] {
+        let [a, b] = self.bodies;
+        // SAFETY: Jolt keeps the bodies alive during the callback, and found these sub-shapes.
+        unsafe {
+            [
+                shape::material(sys::Body_GetShape(a), self.sub_shape1),
+                shape::material(sys::Body_GetShape(b), self.sub_shape2),
+            ]
+        }
+    }
+
+    /// The compound parts that touch, on the first and second bodies. See [`World::part`]. Turn off
+    /// [`crate::BodySettings::merge_contacts`] to get a contact for each part.
+    pub fn parts(&self) -> [Option<u32>; 2] {
+        let [a, b] = self.bodies;
+        // SAFETY: Jolt keeps the bodies alive during the callback.
+        unsafe {
+            [
+                shape::part(sys::Body_GetShape(a), self.sub_shape1),
+                shape::part(sys::Body_GetShape(b), self.sub_shape2),
+            ]
+        }
+    }
+
     /// Yields corresponding world-space points on the first and second bodies.
     pub fn points(&self) -> impl ExactSizeIterator<Item = (Position, Position)> + '_ {
         let manifold = self.manifold;
@@ -220,47 +246,28 @@ pub trait ContactListener: Sync {
     fn removed(&self, _contact: RemovedContact) {}
 }
 
-type Panic = Box<dyn Any + Send>;
-
 struct Callbacks<'a> {
     listener: &'a dyn ContactListener,
     rejected: AtomicBool,
-    // Concurrent callbacks may panic before either thread sees the other's failure.
-    panics: OnceLock<Mutex<Vec<Panic>>>,
+    panics: Arc<Panics>,
 }
 
 unsafe fn invoke<T>(data: *mut c_void, f: impl FnOnce(&Callbacks<'_>) -> T) -> Option<T> {
     // SAFETY: The caller passes on the pointer registered by `step_with_contacts`, whose callbacks
     // outlive the step. Threads share it by reference.
     let state = unsafe { &*data.cast::<Callbacks<'_>>() };
-    if state.panics.get().is_some() {
-        return None;
-    }
     // SAFETY: The step holds an exclusive borrow of this world for the entire callback.
-    match catch_unwind(AssertUnwindSafe(|| unsafe {
-        sys::with_contact_access(|| f(state))
-    })) {
-        Ok(result) => Some(result),
-        Err(payload) => {
-            state
-                .panics
-                .get_or_init(Mutex::default)
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(payload);
-            None
-        }
-    }
+    unsafe { state.panics.catch_contact(|| f(state)) }
 }
 
 unsafe extern "C" fn validate(
     data: *mut c_void,
     a: *const sys::Body,
     b: *const sys::Body,
-    offset: *const NativePosition,
+    offset: *const [Real; 3],
     hit: *const sys::CollideShapeResult,
 ) -> sys::ValidateResult {
-    // SAFETY: Jolt passes live, locked bodies and a live result.
+    // SAFETY: Jolt passes live, locked bodies, and a live offset and result.
     let decision = unsafe {
         invoke(data, |state| {
             let body1 = sys::Body_GetID(a);
@@ -272,8 +279,7 @@ unsafe extern "C" fn validate(
                 user_data2: sys::Body_GetUserData(b),
                 sub_shape1: hit.mSubShapeID1,
                 sub_shape2: hit.mSubShapeID2,
-                // The bridge asserts that the components come first.
-                base_offset: to_position(offset.cast::<[Real; 3]>().read()),
+                base_offset: to_position(*offset),
                 point_on1: to_vector(hit.mContactPointOn1),
                 point_on2: to_vector(hit.mContactPointOn2),
                 penetration_axis: to_vector(hit.mPenetrationAxis),
@@ -317,6 +323,7 @@ unsafe extern "C" fn manifold<const PERSISTED: bool>(
                 sub_shape2: data.mSubShapeID2,
                 normal: to_vector(data.mWorldSpaceNormal),
                 penetration_depth: data.mPenetrationDepth,
+                bodies: [a, b],
                 manifold: &*contact,
             };
             let mut settings = ContactSettings(&mut *settings);
@@ -372,7 +379,7 @@ impl World {
         let callbacks = Callbacks {
             listener,
             rejected: AtomicBool::new(false),
-            panics: OnceLock::new(),
+            panics: Arc::clone(&self.panics),
         };
         let validates = listener.validates();
         // SAFETY: Update joins all jobs before returning. The proxy and its borrowed state remain
@@ -401,21 +408,14 @@ impl World {
         if validates {
             self.recheck = Recheck::All;
         }
-        let result = self.step_with_substeps(seconds, steps);
+        let result = self.update(seconds, steps);
         drop(installed);
         // Jolt writes even rejected pairs to the next cache, so a step without a listener would
         // skip them.
         if callbacks.rejected.into_inner() {
             self.recheck = Recheck::All;
         }
-        if let Some(panics) = callbacks.panics.into_inner() {
-            let mut payloads = panics
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let first = payloads.swap_remove(0);
-            drop(payloads);
-            resume_unwind(first);
-        }
+        self.resume_panic();
         result
     }
 }

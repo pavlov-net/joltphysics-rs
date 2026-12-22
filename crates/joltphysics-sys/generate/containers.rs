@@ -3,6 +3,12 @@ use clang::TypeKind as T;
 use values::Use;
 
 impl<'tu> Generator<'tu> {
+    /// How a function takes a new element as its second parameter.
+    fn element(&mut self, item: clang::Type<'tu>) -> (Abi, String) {
+        self.plain_param(item, "a1", Use::default())
+            .unwrap_or_else(|| self.param(item, "a1").unwrap())
+    }
+
     pub(crate) fn containers(&mut self) {
         let mut seen = BTreeSet::new();
         while let Some((name, t)) = self
@@ -101,11 +107,26 @@ impl<'tu> Generator<'tu> {
                         &Abi::new("const char *", "*const ::std::ffi::c_char"),
                         "return a0->GetError().c_str()",
                     );
+                    let (result, get) = match values::pointee(item) {
+                        Some((object, constant)) => (
+                            self.ty(object).unwrap().ptr(constant),
+                            "return a0->Get().GetPtr()",
+                        ),
+                        None => (inner.ptr(true), "return &a0->Get()"),
+                    };
+                    self.emit(&format!("{name}_Get"), &[c], &result, get);
+                    let (param, pass) = self.element(item);
                     self.emit(
-                        &format!("{name}_Get"),
-                        &[c],
-                        &inner.ptr(true),
-                        "return &a0->Get()",
+                        &format!("{name}_Set"),
+                        &[p.clone(), param],
+                        &Abi::void(),
+                        &format!("a0->Set({pass})"),
+                    );
+                    self.emit(
+                        &format!("{name}_SetError"),
+                        &[p, Abi::new("const char *", "*const ::std::ffi::c_char")],
+                        &Abi::void(),
+                        "a0->SetError(a1)",
                     );
                 }
                 "JPH::StridedPtr" => {
@@ -213,6 +234,12 @@ impl<'tu> Generator<'tu> {
                             );
                         }
                         self.emit(
+                            &format!("{name}_shrink_to_fit"),
+                            std::slice::from_ref(&p),
+                            &Abi::void(),
+                            "a0->shrink_to_fit()",
+                        );
+                        self.emit(
                             &format!("{name}_reserve"),
                             &[p.clone(), size.clone()],
                             &Abi::void(),
@@ -225,9 +252,7 @@ impl<'tu> Generator<'tu> {
                     ) {
                         continue;
                     }
-                    let (param, pass) = self
-                        .plain_param(item, "a1", Use::default())
-                        .unwrap_or_else(|| self.param(item, "a1").unwrap());
+                    let (param, pass) = self.element(item);
                     self.emit(
                         &format!("{name}_push"),
                         &[p.clone(), param],

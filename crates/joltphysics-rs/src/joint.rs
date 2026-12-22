@@ -1,11 +1,12 @@
 //! Mechanical constraints between rigid bodies.
 
 use crate::{
-    BodyId, Error, Motion, Position, Real, Vector, World,
+    BodyId, Error, Motion, Position, Real, Rotation, Vector, World,
     handles::{Handle, Store},
-    math::{read, to_position, to_vector},
+    math::{read, rotate, to_local, to_position, to_rotation, to_vector},
+    shape::center_of_mass,
     sys::*,
-    world::checked_position,
+    world::{checked_position, checked_rotation},
 };
 use std::{
     collections::HashMap,
@@ -14,7 +15,8 @@ use std::{
 };
 
 /// Anchors and axes are in world space. Distances use meters and angles use radians.
-/// The initial relative orientation defines zero rotation.
+/// The initial relative orientation defines zero rotation. With
+/// [`World::add_joint_with_frames`], the frames replace world space and define zero instead.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Joint {
@@ -135,6 +137,82 @@ pub enum Joint {
         /// Radians that the pinion turns for each meter the rack moves.
         ratio: f32,
     },
+}
+
+/// Where a joint attaches to a body: the origin and axes of the joint, relative to the body's
+/// origin.
+#[derive(Debug, Clone, Copy)]
+pub struct JointFrame {
+    /// Origin of the joint in the space of the body.
+    pub position: Position,
+    /// Orientation of the joint relative to the body. A unit quaternion, in XYZW order with array
+    /// math.
+    pub rotation: Rotation,
+}
+
+impl JointFrame {
+    /// Creates a frame from its origin and orientation. The rotation is in XYZW order.
+    pub fn new(position: impl Into<[Real; 3]>, rotation: impl Into<[f32; 4]>) -> Self {
+        Self {
+            position: to_position(position.into()),
+            rotation: to_rotation(rotation.into()),
+        }
+    }
+
+    /// Jolt measures from the center of mass of a body instead of its origin.
+    fn relative_to(self, center: [f32; 3]) -> Result<([Real; 3], [f32; 4]), Error> {
+        let origin = checked_position(self.position)?;
+        Ok((
+            std::array::from_fn(|i| origin[i] - Real::from(center[i])),
+            checked_rotation(self.rotation)?,
+        ))
+    }
+}
+
+/// The space that the anchors and axes of a joint are in.
+#[derive(Clone, Copy)]
+pub(crate) enum JointSpace {
+    World,
+    /// The pose of the joint relative to the center of mass of each body.
+    Bodies([([Real; 3], [f32; 4]); 2]),
+}
+
+impl JointSpace {
+    fn native(self) -> EConstraintSpace {
+        match self {
+            Self::World => EConstraintSpace::WorldSpace,
+            Self::Bodies(_) => EConstraintSpace::LocalToBodyCOM,
+        }
+    }
+
+    /// The point relative to one of the bodies.
+    fn point(self, body: usize, point: Position) -> Result<[Real; 3], Error> {
+        let point = checked_position(point)?;
+        let Self::Bodies(frames) = self else {
+            return Ok(point);
+        };
+        let (origin, rotation) = frames[body];
+        let offset = rotate(rotation, point.map(to_local));
+        checked_position(std::array::from_fn(|i| origin[i] + Real::from(offset[i])))
+    }
+
+    /// The point relative to both bodies.
+    fn points(self, point: Position) -> Result<[[Real; 3]; 2], Error> {
+        Ok([self.point(0, point)?, self.point(1, point)?])
+    }
+
+    /// The unit axis relative to one of the bodies.
+    fn axis(self, body: usize, axis: [f32; 3]) -> Result<[f32; 3], Error> {
+        match self {
+            Self::World => Ok(axis),
+            Self::Bodies(frames) => unit_axis(rotate(frames[body].1, axis)),
+        }
+    }
+
+    /// The unit axis relative to both bodies.
+    fn axes(self, axis: [f32; 3]) -> Result<[[f32; 3]; 2], Error> {
+        Ok([self.axis(0, axis)?, self.axis(1, axis)?])
+    }
 }
 
 /// A range of movement for a joint, in meters or radians.
@@ -329,25 +407,45 @@ impl Joint {
     }
 
     /// The caller must have registered Jolt's allocator.
-    pub(crate) unsafe fn settings(self) -> Result<Owned<TwoBodyConstraintSettings>, Error> {
+    pub(crate) unsafe fn settings(
+        self,
+        space: JointSpace,
+    ) -> Result<Owned<TwoBodyConstraintSettings>, Error> {
         // Creates native settings with these fields and Jolt's defaults for the others.
         macro_rules! native {
             ($data:ident { $($field:ident: $value:expr,)* }) => {{
-                // SAFETY: The caller registered Jolt's allocator.
-                let data = $data { $($field: $value,)* ..unsafe { $data::defaults() } };
+                let data = $data {
+                    mSpace: space.native(),
+                    $($field: $value,)*
+                    // SAFETY: The caller registered Jolt's allocator.
+                    ..unsafe { $data::defaults() }
+                };
                 // SAFETY: As above.
                 unsafe { data.create() }.upcast()
             }};
         }
+        // The bodies' own positions define zero in world space.
+        let detect = matches!(space, JointSpace::World);
         Ok(match self {
-            Joint::Fixed => native!(FixedConstraintSettingsData {
-                mAutoDetectPoint: true,
-            }),
+            Joint::Fixed => {
+                let [point1, point2] = space.points(Position::default())?;
+                let [x1, x2] = space.axes([1., 0., 0.])?;
+                let [y1, y2] = space.axes([0., 1., 0.])?;
+                native!(FixedConstraintSettingsData {
+                    mAutoDetectPoint: detect,
+                    mPoint1: point1,
+                    mPoint2: point2,
+                    mAxisX1: x1,
+                    mAxisX2: x2,
+                    mAxisY1: y1,
+                    mAxisY2: y2,
+                })
+            }
             Joint::Point { anchor } => {
-                let anchor = checked_position(anchor)?;
+                let [point1, point2] = space.points(anchor)?;
                 native!(PointConstraintSettingsData {
-                    mPoint1: anchor,
-                    mPoint2: anchor,
+                    mPoint1: point1,
+                    mPoint2: point2,
                 })
             }
             Joint::Distance {
@@ -360,8 +458,8 @@ impl Joint {
                     return Err(Error::InvalidValue);
                 }
                 native!(DistanceConstraintSettingsData {
-                    mPoint1: checked_position(first)?,
-                    mPoint2: checked_position(second)?,
+                    mPoint1: space.point(0, first)?,
+                    mPoint2: space.point(1, second)?,
                     mMinDistance: min,
                     mMaxDistance: max,
                 })
@@ -375,16 +473,17 @@ impl Joint {
                 if !spans_zero(min_angle, max_angle, PI) {
                     return Err(Error::InvalidValue);
                 }
-                let anchor = checked_position(anchor)?;
                 let axis = unit_axis(axis)?;
-                let normal = perpendicular(axis);
+                let [point1, point2] = space.points(anchor)?;
+                let [axis1, axis2] = space.axes(axis)?;
+                let [normal1, normal2] = space.axes(perpendicular(axis))?;
                 native!(HingeConstraintSettingsData {
-                    mPoint1: anchor,
-                    mPoint2: anchor,
-                    mHingeAxis1: axis,
-                    mHingeAxis2: axis,
-                    mNormalAxis1: normal,
-                    mNormalAxis2: normal,
+                    mPoint1: point1,
+                    mPoint2: point2,
+                    mHingeAxis1: axis1,
+                    mHingeAxis2: axis2,
+                    mNormalAxis1: normal1,
+                    mNormalAxis2: normal2,
                     mLimitsMin: min_angle,
                     mLimitsMax: max_angle,
                 })
@@ -394,13 +493,17 @@ impl Joint {
                     return Err(Error::InvalidValue);
                 }
                 let axis = unit_axis(axis)?;
-                let normal = perpendicular(axis);
+                let [point1, point2] = space.points(Position::default())?;
+                let [axis1, axis2] = space.axes(axis)?;
+                let [normal1, normal2] = space.axes(perpendicular(axis))?;
                 native!(SliderConstraintSettingsData {
-                    mAutoDetectPoint: true,
-                    mSliderAxis1: axis,
-                    mSliderAxis2: axis,
-                    mNormalAxis1: normal,
-                    mNormalAxis2: normal,
+                    mAutoDetectPoint: detect,
+                    mPoint1: point1,
+                    mPoint2: point2,
+                    mSliderAxis1: axis1,
+                    mSliderAxis2: axis2,
+                    mNormalAxis1: normal1,
+                    mNormalAxis2: normal2,
                     mLimitsMin: min,
                     mLimitsMax: max,
                 })
@@ -413,13 +516,13 @@ impl Joint {
                 if !(0.0..=PI).contains(&half_angle) {
                     return Err(Error::InvalidValue);
                 }
-                let anchor = checked_position(anchor)?;
-                let axis = unit_axis(axis)?;
+                let [point1, point2] = space.points(anchor)?;
+                let [axis1, axis2] = space.axes(unit_axis(axis)?)?;
                 native!(ConeConstraintSettingsData {
-                    mPoint1: anchor,
-                    mPoint2: anchor,
-                    mTwistAxis1: axis,
-                    mTwistAxis2: axis,
+                    mPoint1: point1,
+                    mPoint2: point2,
+                    mTwistAxis1: axis1,
+                    mTwistAxis2: axis2,
                     mHalfConeAngle: half_angle,
                 })
             }
@@ -439,15 +542,17 @@ impl Joint {
                 {
                     return Err(Error::InvalidValue);
                 }
-                let anchor = checked_position(anchor)?;
                 let (twist_axis, plane_axis) = unit_axes(twist_axis, plane_axis)?;
+                let [point1, point2] = space.points(anchor)?;
+                let [twist1, twist2] = space.axes(twist_axis)?;
+                let [plane1, plane2] = space.axes(plane_axis)?;
                 native!(SwingTwistConstraintSettingsData {
-                    mPosition1: anchor,
-                    mPosition2: anchor,
-                    mTwistAxis1: twist_axis,
-                    mTwistAxis2: twist_axis,
-                    mPlaneAxis1: plane_axis,
-                    mPlaneAxis2: plane_axis,
+                    mPosition1: point1,
+                    mPosition2: point2,
+                    mTwistAxis1: twist1,
+                    mTwistAxis2: twist2,
+                    mPlaneAxis1: plane1,
+                    mPlaneAxis2: plane2,
                     mSwingType: swing.into(),
                     mNormalHalfConeAngle: normal_half_angle,
                     mPlaneHalfConeAngle: plane_half_angle,
@@ -467,15 +572,17 @@ impl Joint {
                 {
                     return Err(Error::InvalidValue);
                 }
-                let anchor = checked_position(anchor)?;
                 let (x_axis, y_axis) = unit_axes(x_axis, y_axis)?;
+                let [point1, point2] = space.points(anchor)?;
+                let [x1, x2] = space.axes(x_axis)?;
+                let [y1, y2] = space.axes(y_axis)?;
                 native!(SixDOFConstraintSettingsData {
-                    mPosition1: anchor,
-                    mPosition2: anchor,
-                    mAxisX1: x_axis,
-                    mAxisX2: x_axis,
-                    mAxisY1: y_axis,
-                    mAxisY2: y_axis,
+                    mPosition1: point1,
+                    mPosition2: point2,
+                    mAxisX1: x1,
+                    mAxisX2: x2,
+                    mAxisY1: y1,
+                    mAxisY2: y2,
                     mSwingType: swing.into(),
                     mLimitMin: limits.map(|l| l.min),
                     mLimitMax: limits.map(|l| l.max),
@@ -497,8 +604,8 @@ impl Joint {
                 // Jolt replaces a negative length with the current one.
                 let length = length.unwrap_or(JointLimits::new(0., -1.));
                 native!(PulleyConstraintSettingsData {
-                    mBodyPoint1: checked_position(first)?,
-                    mBodyPoint2: checked_position(second)?,
+                    mBodyPoint1: space.point(0, first)?,
+                    mBodyPoint2: space.point(1, second)?,
                     mFixedPoint1: checked_position(first_pulley)?,
                     mFixedPoint2: checked_position(second_pulley)?,
                     mRatio: ratio,
@@ -513,8 +620,8 @@ impl Joint {
             } => {
                 check_ratio(ratio)?;
                 native!(GearConstraintSettingsData {
-                    mHingeAxis1: unit_axis(first_axis)?,
-                    mHingeAxis2: unit_axis(second_axis)?,
+                    mHingeAxis1: space.axis(0, unit_axis(first_axis)?)?,
+                    mHingeAxis2: space.axis(1, unit_axis(second_axis)?)?,
                     mRatio: ratio,
                 })
             }
@@ -525,8 +632,8 @@ impl Joint {
             } => {
                 check_ratio(ratio)?;
                 native!(RackAndPinionConstraintSettingsData {
-                    mHingeAxis: unit_axis(pinion_axis)?,
-                    mSliderAxis: unit_axis(rack_axis)?,
+                    mHingeAxis: space.axis(0, unit_axis(pinion_axis)?)?,
+                    mSliderAxis: space.axis(1, unit_axis(rack_axis)?)?,
                     mRatio: ratio,
                 })
             }
@@ -784,8 +891,7 @@ impl Joints {
     ) -> Option<[f32; 3]> {
         self.by_body.contains_key(&body.bits()).then(|| {
             // SAFETY: The caller supplies live shapes.
-            let center = |shape| read(|v| unsafe { Shape_GetCenterOfMass_into(shape, v) });
-            let (old, new): ([f32; 3], [f32; 3]) = (center(old), center(new));
+            let (old, new) = unsafe { (center_of_mass(old), center_of_mass(new)) };
             std::array::from_fn(|i| new[i] - old[i])
         })
     }
@@ -812,6 +918,38 @@ impl World {
         joint: Joint,
     ) -> Result<JointId, Error> {
         self.check_joint_bodies(first, second)?;
+        self.create_joint(first, second, JointSpace::World, joint)
+    }
+
+    /// As [`Self::add_joint`], for bodies that aren't where the joint wants them yet. The anchors
+    /// and axes of the joint are in the space of the frames, which it pulls together. Its limits
+    /// and motors measure how far the second frame has moved from the first. Without a second body,
+    /// the second frame is in world space. So are the fixed points of a pulley, in either case.
+    pub fn add_joint_with_frames(
+        &mut self,
+        first: &BodyId,
+        second: Option<&BodyId>,
+        [first_frame, second_frame]: [JointFrame; 2],
+        joint: Joint,
+    ) -> Result<JointId, Error> {
+        self.check_joint_bodies(first, second)?;
+        // SAFETY: `check_joint_bodies` checked the bodies, which keep their shapes alive.
+        let mut center = |body| unsafe { center_of_mass(Body_GetShape(self.exclusive_body(body))) };
+        let space = JointSpace::Bodies([
+            first_frame.relative_to(center(first))?,
+            second_frame.relative_to(second.map_or([0.; 3], &mut center))?,
+        ]);
+        self.create_joint(first, second, space, joint)
+    }
+
+    /// The caller has checked the bodies.
+    fn create_joint(
+        &mut self,
+        first: &BodyId,
+        second: Option<&BodyId>,
+        space: JointSpace,
+        joint: Joint,
+    ) -> Result<JointId, Error> {
         if matches!(joint, Joint::Gear { .. } | Joint::RackAndPinion { .. }) {
             // Jolt reads the inertia of both bodies without checking that they have one.
             let dynamic = |body| self.motion(body) == Motion::Dynamic;
@@ -820,7 +958,7 @@ impl World {
             }
         }
         // SAFETY: Creating the world registered Jolt's allocator.
-        let settings = unsafe { joint.settings()? };
+        let settings = unsafe { joint.settings(space)? };
         Ok(self.connect(first, second, false, &settings))
     }
 

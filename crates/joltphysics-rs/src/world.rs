@@ -1,6 +1,8 @@
 use crate::{
     Activation, MotionQuality, ObjectLayer, Position, Real, Rotation, ShapeError, Vector,
-    math::{invertible, nonnegative, read},
+    callbacks::Panics,
+    jobs::{Jobs, Workers},
+    math::{dot, invertible, nonnegative, read, to_array, to_rotation, to_vector},
     sys::*,
 };
 use std::{
@@ -167,8 +169,8 @@ pub struct WorldSettings {
     pub max_contact_constraints: u32,
     /// Zero lets Jolt choose the lock count.
     pub body_mutexes: u32,
-    /// Additional simulation threads. Zero runs the update on the calling thread.
-    pub worker_threads: u16,
+    /// The threads that help the calling thread with a step.
+    pub workers: Workers,
     /// The broad-phase tree for each object layer.
     pub broad_phase_layers: Vec<u8>,
     /// Pairs of object layers that collide, in either order.
@@ -182,7 +184,7 @@ impl Default for WorldSettings {
             max_body_pairs: 65_536,
             max_contact_constraints: 10_240,
             body_mutexes: 0,
-            worker_threads: 0,
+            workers: Workers::None,
             broad_phase_layers: vec![0, 1],
             collision_pairs: vec![(STATIC, MOVING), (MOVING, MOVING)],
         }
@@ -228,8 +230,10 @@ pub struct BodySettings {
     pub max_linear_velocity: f32,
     /// Speed limit in radians per second.
     pub max_angular_velocity: f32,
-    /// Kilograms. None uses the density of the shape. The inertia follows from the shape either way.
+    /// Kilograms. None uses the density of the shape.
     pub mass: Option<f32>,
+    /// How hard the body is to rotate. None derives it from the shape and the mass.
+    pub inertia: Option<Inertia>,
     /// The world axes along and around which a dynamic body can move.
     pub degrees_of_freedom: DegreesOfFreedom,
     /// Let a static body become kinematic or dynamic later.
@@ -241,6 +245,51 @@ pub struct BodySettings {
     pub gyroscopic_force: bool,
     /// Avoid collisions with the internal edges of meshes and compounds, at some cost.
     pub enhanced_internal_edge_removal: bool,
+    /// Merge contacts that share a normal, if the other body allows it too. A merged contact reports
+    /// only the sub-shapes that touch most deeply, so turn this off if you use the materials or
+    /// parts of contacts.
+    pub merge_contacts: bool,
+}
+
+/// Resistance to rotation around the center of mass. [`World::set_shape`] replaces it with that of
+/// the new shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Inertia {
+    /// Moments of inertia around the principal axes, in kg m². Their length must be above 1e-6.
+    pub moments: Vector,
+    /// Orientation of the principal axes relative to the body. A unit quaternion, in XYZW order
+    /// with array math.
+    pub axes: Rotation,
+}
+
+impl Inertia {
+    /// Creates an inertia from its moments and the orientation of their axes. The rotation is in
+    /// XYZW order.
+    pub fn new(moments: impl Into<[f32; 3]>, axes: impl Into<[f32; 4]>) -> Self {
+        Self {
+            moments: to_vector(moments.into()),
+            axes: to_rotation(axes.into()),
+        }
+    }
+
+    /// The tensor in the space of the body, in column-major order.
+    fn tensor(self) -> Result<[f32; 16], Error> {
+        let moments = to_array(self.moments);
+        let axes = checked_rotation(self.axes)?;
+        // Jolt replaces an inertia near zero with that of a sphere with a radius of one meter.
+        if !moments.into_iter().all(invertible) || dot(moments, moments) <= 1e-12 {
+            return Err(Error::InvalidValue);
+        }
+        // SAFETY: The arguments outlive the calls, and the quaternion is normalized.
+        let tensor = unsafe {
+            let rotation = read(|m| Mat44_sRotation_Quat_into(&raw const axes, m));
+            let scaled = read(|m| Mat44_PreScaled_into(&raw const rotation, &raw const moments, m));
+            read(|m| {
+                Mat44_Multiply3x3RightTransposed_into(&raw const scaled, &raw const rotation, m);
+            })
+        };
+        Ok(tensor)
+    }
 }
 
 /// The world axes along and around which a dynamic body can move. Combine them with `|`.
@@ -282,7 +331,7 @@ impl BodySettings {
         let fixed = motion == Motion::Static;
         Self {
             position: crate::math::to_position(position),
-            rotation: crate::math::to_rotation(rotation),
+            rotation: to_rotation(rotation),
             motion,
             layer: if fixed { STATIC } else { MOVING },
             activation: if fixed {
@@ -304,11 +353,13 @@ impl BodySettings {
             max_linear_velocity: 500.,
             max_angular_velocity: 0.25 * std::f32::consts::PI * 60.,
             mass: None,
+            inertia: None,
             degrees_of_freedom: DegreesOfFreedom::ALL,
             allow_motion_change: false,
             collide_kinematic_vs_non_dynamic: false,
             gyroscopic_force: false,
             enhanced_internal_edge_removal: false,
+            merge_contacts: true,
         }
     }
 }
@@ -347,16 +398,10 @@ impl LayerRules {
         rules.pairs.binary_search(&(a.min(b), a.max(b))).is_ok()
     }
 
-    unsafe extern "C" fn broad(
-        data: *mut std::ffi::c_void,
-        layer: ObjectLayer,
-        tree: *const BroadPhaseLayer,
-    ) -> bool {
+    unsafe extern "C" fn broad(data: *mut std::ffi::c_void, layer: ObjectLayer, tree: u8) -> bool {
         // SAFETY: The world owns these rules and drops them after the filters that use them.
         let rules = unsafe { &*data.cast::<Self>() };
-        // SAFETY: Jolt passes a live layer.
-        let value = unsafe { BroadPhaseLayer_GetValue(tree) };
-        rules.trees.binary_search(&(layer, value)).is_ok()
+        rules.trees.binary_search(&(layer, tree)).is_ok()
     }
 }
 
@@ -384,9 +429,12 @@ pub struct World {
     _pairs: Owned<ObjectLayerPairFilter>,
     _filter: Owned<ObjectVsBroadPhaseLayerFilter>,
     _rules: Arc<LayerRules>,
+    pub(crate) shape_filter: Option<crate::filter::ShapeFilter>,
     max_substeps: u32,
     pub(crate) allocator: Owned<TempAllocator>,
-    jobs: Owned<JobSystem>,
+    jobs: Jobs,
+    /// The panics of every callback during a step.
+    pub(crate) panics: Arc<Panics>,
     pub(crate) joints: crate::joint::Joints,
     pub(crate) vehicles: crate::handles::Store<crate::vehicle::VehicleEntry>,
     pub(crate) vehicle_bodies: std::collections::HashMap<u32, crate::VehicleId>,
@@ -397,6 +445,8 @@ pub struct World {
     pub(crate) epoch: u64,
     pub(crate) retired: std::collections::HashMap<u32, u8>,
     pub(crate) recheck: Recheck,
+    /// Counts changes of the shape filter.
+    pub(crate) filter_version: u64,
     removals_since_rebuild: usize,
 }
 
@@ -436,6 +486,7 @@ impl World {
         {
             return Err(Error::InvalidLayer);
         }
+        let workers = settings.workers.count();
         // SAFETY: The settings are within Jolt's limits. The world owns everything the system
         // refers to and drops the system first.
         unsafe {
@@ -444,7 +495,7 @@ impl World {
                 || !(1..=PhysicsSystem_cMaxContactConstraintsLimit())
                     .contains(&settings.max_contact_constraints)
                 || settings.body_mutexes > 64
-                || i32::from(settings.worker_threads) >= PhysicsUpdateContext_cMaxConcurrency()
+                || i32::from(workers) >= PhysicsUpdateContext_cMaxConcurrency()
             {
                 return Err(Error::InvalidCapacity);
             }
@@ -454,14 +505,11 @@ impl World {
             ));
             let data = Arc::as_ptr(&rules).cast_mut().cast();
             let layers = BroadPhaseLayerInterfaceTable_new(count as u32, trees);
-            let native_trees: Vec<_> = (0..trees)
-                .map(|tree| BroadPhaseLayer_new_u8(tree as u8))
-                .collect();
             for (layer, &tree) in settings.broad_phase_layers.iter().enumerate() {
                 BroadPhaseLayerInterfaceTable_MapObjectToBroadPhaseLayer(
                     layers.as_ptr(),
                     layer as ObjectLayer,
-                    native_trees[tree as usize].as_ptr(),
+                    tree,
                 );
             }
             let pairs = ObjectLayerPairFilter_from_callbacks(
@@ -489,17 +537,8 @@ impl World {
                 pairs.as_ptr(),
             );
             let max_jobs = JPH_cMaxPhysicsJobs() as u32;
-            let jobs: Owned<JobSystem> = if settings.worker_threads == 0 {
-                JobSystemSingleThreaded_new_u32(max_jobs).upcast()
-            } else {
-                JobSystemThreadPool_new_u32_u32_i32(
-                    max_jobs,
-                    JPH_cMaxPhysicsBarriers() as u32,
-                    i32::from(settings.worker_threads),
-                )
-                .upcast::<JobSystemWithBarrier>()
-                .upcast()
-            };
+            let panics = Arc::new(Panics::default());
+            let jobs = Jobs::new(settings.workers, &panics);
             // Larger requests fall back to the heap.
             let scratch = settings
                 .max_contact_constraints
@@ -513,10 +552,12 @@ impl World {
                 _pairs: pairs,
                 _filter: filter,
                 _rules: rules,
+                shape_filter: None,
                 // PhysicsUpdateContext retains 12 handles and 10 job arrays per step.
                 // Include transient collision and CCD jobs, plus the queue sentinel.
-                max_substeps: (max_jobs - 1) / (12 + 12 * (1 + u32::from(settings.worker_threads))),
+                max_substeps: (max_jobs - 1) / (12 + 12 * (1 + u32::from(workers))),
                 jobs,
+                panics,
                 allocator,
                 characters: Default::default(),
                 crowd: CharacterVsCharacterCollisionSimple_new(),
@@ -532,6 +573,7 @@ impl World {
                 slots: (0..settings.max_bodies).map(|_| OnceLock::new()).collect(),
                 retired: Default::default(),
                 recheck: Recheck::None,
+                filter_version: 0,
                 removals_since_rebuild: 0,
                 epoch: 0,
             })
@@ -541,7 +583,7 @@ impl World {
     /// Acceleration in meters per second squared.
     pub fn gravity(&self) -> Vector {
         // SAFETY: The system lives as long as this world.
-        crate::math::to_vector(read(|v| unsafe {
+        to_vector(read(|v| unsafe {
             PhysicsSystem_GetGravity_into(self.as_raw(), v);
         }))
     }
@@ -631,6 +673,13 @@ impl World {
 
     /// Substeps shorter than a nanosecond are rejected, except for a duration of zero.
     pub fn step_with_substeps(&mut self, seconds: f32, steps: u16) -> Result<(), Error> {
+        let result = self.update(seconds, steps);
+        self.resume_panic();
+        result
+    }
+
+    /// Steps the world, and leaves any panics for the caller to resume.
+    pub(crate) fn update(&mut self, seconds: f32, steps: u16) -> Result<(), Error> {
         if !nonnegative(seconds)
             || steps == 0
             || u32::from(steps) > self.max_substeps
@@ -654,6 +703,7 @@ impl World {
                 self.allocator.as_ptr(),
                 self.jobs.as_ptr(),
             );
+            self.jobs.finish();
             if recheck {
                 PhysicsSettings_set_mUseBodyPairContactCache(settings, true);
             }
@@ -699,16 +749,13 @@ impl World {
                 &raw mut rotation,
             );
         }
-        (
-            crate::math::to_position(position),
-            crate::math::to_rotation(rotation),
-        )
+        (crate::math::to_position(position), to_rotation(rotation))
     }
 
     /// World-space orientation, in XYZW order with array math.
     pub fn rotation(&self, body: &BodyId) -> Rotation {
         // SAFETY: `id` panics unless the body is live in this world.
-        crate::math::to_rotation(read(|q| unsafe {
+        to_rotation(read(|q| unsafe {
             BodyInterface_GetRotation_into(self.bodies(), self.id(body), q);
         }))
     }
@@ -716,7 +763,7 @@ impl World {
     /// Velocity of the center of mass, in meters per second.
     pub fn linear_velocity(&self, body: &BodyId) -> Vector {
         // SAFETY: `id` panics unless the body is live in this world.
-        crate::math::to_vector(read(|v| unsafe {
+        to_vector(read(|v| unsafe {
             BodyInterface_GetLinearVelocity_into(self.bodies(), self.id(body), v);
         }))
     }
@@ -730,6 +777,22 @@ impl World {
         let (a, b) = (self.id(first), self.id(second));
         // SAFETY: `id` checked both bodies.
         unsafe { PhysicsSystem_WereBodiesInContact(self.as_raw(), a, b) }
+    }
+
+    /// The part of a body's compound shape that holds a sub-shape from a query, as an index into
+    /// the parts it was created from. For nested compounds, this is a part of the outermost one.
+    /// None if the shape isn't a compound, or has changed so that the ID is no longer valid. A
+    /// compound of a single part doesn't count, so this looks inside that part.
+    ///
+    /// # Panics
+    /// Panics if the identifier belongs to a different world.
+    pub fn part(&self, body: &BodyId, sub_shape: u32) -> Option<u32> {
+        // SAFETY: `id` panics unless the body is live in this world. The reference keeps its shape
+        // alive.
+        unsafe {
+            let shape = BodyInterface_GetShape(self.bodies(), self.id(body));
+            crate::shape::part(RefConst_Shape_GetPtr(shape.as_ptr()), sub_shape)
+        }
     }
 
     /// Resolve an ID reported by a native callback against the current occupants.
@@ -948,6 +1011,7 @@ pub(crate) fn body_data(
         mApplyGyroscopicForce: settings.gyroscopic_force,
         mMotionQuality: settings.motion_quality.into(),
         mEnhancedInternalEdgeRemoval: settings.enhanced_internal_edge_removal,
+        mUseManifoldReduction: settings.merge_contacts,
         mAllowSleeping: settings.allow_sleeping,
         mFriction: settings.friction,
         mRestitution: settings.restitution,
@@ -958,7 +1022,13 @@ pub(crate) fn body_data(
         mGravityFactor: settings.gravity_factor,
         ..unsafe { BodyCreationSettingsData::defaults() }
     };
-    if let Some(mass) = settings.mass {
+    if let Some(inertia) = settings.inertia {
+        data.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+        data.mMassPropertiesOverride = MassPropertiesData {
+            mMass: settings.mass.unwrap_or_else(|| shape.mass()),
+            mInertia: inertia.tensor()?,
+        };
+    } else if let Some(mass) = settings.mass {
         data.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
         data.mMassPropertiesOverride.mMass = mass;
     }

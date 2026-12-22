@@ -112,7 +112,7 @@ fn physics_scene_binary_round_trip_preserves_shared_shapes() {
         let result =
             PhysicsScene_sRestoreFromBinaryState(StreamInWrapper_as_StreamIn(reader.as_ptr()));
         assert!(Result_Ref_PhysicsScene_IsValid(result.as_ptr()));
-        let scene = Ref_PhysicsScene_GetPtr(Result_Ref_PhysicsScene_Get(result.as_ptr()));
+        let scene = Result_Ref_PhysicsScene_Get(result.as_ptr());
         assert_eq!(PhysicsScene_GetNumBodies(scene), 2);
         let bodies = PhysicsScene_GetBodies_const(scene);
         let first = Array_BodyCreationSettings_index_const(bodies, 0);

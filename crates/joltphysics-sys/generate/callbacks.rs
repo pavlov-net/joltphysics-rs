@@ -1,4 +1,5 @@
-use super::{Abi, Generator, scalar};
+use super::{Abi, Generator, cpp_name, scalar};
+use crate::generate::values::{Use, primitive};
 use clang::{Type, TypeKind as T};
 use std::fmt::Write;
 
@@ -6,6 +7,7 @@ use std::fmt::Write;
 // native entry point because there is no context argument in that pointer.
 const SLOTS: usize = 16;
 
+/// The parts of a function that calls into Rust.
 pub(super) struct CallbackArgs {
     pub data: Abi,
     pub cpp: String,
@@ -56,15 +58,21 @@ impl<'tu> Generator<'tu> {
         {
             let ty = arg.get_canonical_type();
             let name = names.get(i).cloned().unwrap_or_else(|| format!("p{i}"));
-            let (abi, pass) = self.param(ty, &format!("a{}", i + 1))?;
-            let address = match ty.get_kind() {
-                T::Record | T::LValueReference | T::RValueReference => "&",
-                _ => "",
+            let input = format!("a{}", i + 1);
+            let ((abi, pass), lent) = match Self::lent_param(ty, &name) {
+                Some(lent) => (self.plain_param(ty, &input, Use::default()).unwrap(), lent),
+                None => {
+                    let address = match ty.get_kind() {
+                        T::Record | T::LValueReference | T::RValueReference => "&",
+                        _ => "",
+                    };
+                    (self.param(ty, &input)?, format!("{address}{name}"))
+                }
             };
             write!(cpp, ", {}", abi.cpp).unwrap();
             write!(rust, ", {name}: {}", abi.rs).unwrap();
             native.push(format!("{} {name}", ty.get_display_name()));
-            write!(forward, ", {address}{name}").unwrap();
+            write!(forward, ", {lent}").unwrap();
             self.callback_args.push(abi.clone());
             parameters.push(abi);
             values.push(pass);
@@ -78,6 +86,48 @@ impl<'tu> Generator<'tu> {
             parameters,
             values: values.join(", "),
         })
+    }
+
+    /// Returns the result of a callback to Jolt. Gives the C++ and Rust types that the callback
+    /// returns, and the statements that call it.
+    pub(super) fn callback_result(
+        &mut self,
+        native: Type<'tu>,
+        callback: &str,
+        args: &mut CallbackArgs,
+    ) -> Result<(Abi, String), String> {
+        let native = native.get_canonical_type();
+        let cpp = cpp_name(native);
+        let forward = &args.forward;
+        let plain = primitive(&cpp);
+        let out = match (native.get_kind(), &plain) {
+            (T::Record, Some(value)) if value.is_scalar() => {
+                let call = format!("return load<{cpp}>({callback}({forward}))");
+                return Ok((value.abi.clone(), call));
+            }
+            (T::Record, Some(value)) => value.abi.clone(),
+            // The callback assigns to an object that starts out empty.
+            (T::Record, None) => self.ty(native)?,
+            (T::Enum, _) => {
+                let underlying = format!("std::underlying_type_t<{cpp}>");
+                let call = format!("return static_cast<{cpp}>({callback}({forward}))");
+                return Ok((Abi::new(underlying, self.ty(native)?.rs), call));
+            }
+            _ => return Ok((self.ty(native)?, format!("return {callback}({forward})"))),
+        };
+        let result = if plain.is_some() {
+            format!("load<{cpp}>(result)")
+        } else {
+            "result".into()
+        };
+        let call = format!(
+            "{} result; {callback}({forward}, &result); return {result}",
+            out.cpp
+        );
+        let out = out.ptr(false);
+        write!(args.cpp, ", {}", out.cpp).unwrap();
+        write!(args.rust, ", result: {}", out.rs).unwrap();
+        Ok((Abi::void(), call))
     }
 
     pub(crate) fn callback_adapter(&mut self, pointer: Type<'tu>) -> Result<Abi, String> {

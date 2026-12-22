@@ -4,7 +4,7 @@ use crate::{
     BodyId, Error, ObjectLayer, Position, Rotation, Spring, Vector, World,
     handles::Handle,
     joint::{unit_axes, unit_axis},
-    math::{read, to_array, to_position, to_rotation, to_vector},
+    math::{read, rotate, to_array, to_position, to_rotation, to_vector},
     settings::settings,
     sys::*,
     world::{check, checked_vector},
@@ -727,10 +727,8 @@ impl VehicleSettings {
             );
             let list = VehicleConstraintSettings_mWheels(n);
             Array_Ref_WheelSettings_reserve(list, wheels.len());
-            let shared = Ref_WheelSettings_new();
             for wheel in &wheels {
-                Ref_WheelSettings_set(shared.as_ptr(), wheel.as_ptr());
-                Array_Ref_WheelSettings_push(list, shared.as_ptr());
+                Array_Ref_WheelSettings_push(list, wheel.as_ptr());
             }
             Ref_VehicleControllerSettings_set(
                 VehicleConstraintSettings_mController(n),
@@ -784,12 +782,11 @@ impl World {
         let native = settings.native()?;
         let up = unit_axis(to_array(self.gravity()).map(|x| -x)).or_else(|_| {
             let up = unit_axis(settings.up)?;
-            // SAFETY: The body is live, and the values outlive the calls.
-            Ok::<_, Error>(unsafe {
-                let rotation =
-                    read(|q| BodyInterface_GetRotation_into(self.bodies(), body.bits(), q));
-                read(|v| Quat_mul_Vec3_const_into(&raw const rotation, &raw const up, v))
-            })
+            // SAFETY: The body is live.
+            let rotation = read(|q| unsafe {
+                BodyInterface_GetRotation_into(self.bodies(), body.bits(), q);
+            });
+            Ok::<_, Error>(rotate(rotation, up))
         })?;
         let tester = settings.tester(layer, up)?;
         let owner = self.exclusive_body(body);

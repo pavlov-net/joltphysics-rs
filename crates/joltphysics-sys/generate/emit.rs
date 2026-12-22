@@ -1,6 +1,6 @@
 use super::*;
 use clang::TypeKind as T;
-use values::{Use, Value, is_id, is_math};
+use values::{Use, Value, id, primitive};
 
 fn operation(name: &str) -> &str {
     match name {
@@ -62,18 +62,25 @@ fn inherits(class: Entity, fits: &impl Fn(Entity) -> bool) -> bool {
             .any(|base| inherits(base, fits))
 }
 
+/// Whether objects of the class count their references.
+pub(crate) fn counted(class: Entity) -> bool {
+    inherits(class, &|c| {
+        counts_itself(c) || c.get_name().as_deref() == Some("RefTarget")
+    })
+}
+
+/// Whether the class implements a reference count of its own.
+fn counts_itself(class: Entity) -> bool {
+    class
+        .get_children()
+        .iter()
+        .any(|m| m.get_kind() == K::Method && m.get_name().as_deref() == Some("AddRef"))
+}
+
 /// Whether releasing an object through a pointer to the base does the same as through the class.
 fn releases(base: Entity, class: Entity) -> bool {
     let Some(base) = definition(base) else {
         return false;
-    };
-    let counted = |class| {
-        inherits(class, &|c| {
-            c.get_children()
-                .iter()
-                .any(|m| m.get_kind() == K::Method && m.get_name().as_deref() == Some("Release"))
-                || c.get_name().as_deref() == Some("RefTarget")
-        })
     };
     inherits(base, &|c| {
         c.get_children()
@@ -84,7 +91,12 @@ fn releases(base: Entity, class: Entity) -> bool {
 
 impl<'tu> Generator<'tu> {
     /// Finishes a function that returns a plain value, or writes it to an added last argument.
-    fn lower(value: &Value, expr: &str, label: &mut String, args: &mut Vec<Abi>) -> (Abi, String) {
+    pub(crate) fn lower(
+        value: &Value,
+        expr: &str,
+        label: &mut String,
+        args: &mut Vec<Abi>,
+    ) -> (Abi, String) {
         if value.is_scalar() {
             let abi = value.abi.clone();
             let body = format!("return store<{}>({expr})", abi.cpp);
@@ -216,7 +228,7 @@ impl<'tu> Generator<'tu> {
 
     pub(crate) fn class(&mut self, class: Entity<'tu>, obj: &Abi) {
         self.ty(class.get_type().unwrap()).unwrap();
-        self.listeners(class, &obj.rs);
+        self.subclass(class, &obj.rs);
         let members = class.get_children();
         for alias in members.iter().filter(|m| public(**m)) {
             if matches!(alias.get_kind(), K::TypeAliasDecl | K::TypedefDecl)
@@ -259,6 +271,14 @@ impl<'tu> Generator<'tu> {
         }
         let name = &obj.rs;
         let cpp = &obj.cpp;
+        if destructible && counts_itself(class) && !class.is_abstract_record() {
+            let label = format!("{name}_free");
+            self.docs.insert(
+                label.clone(),
+                "Deletes the object, whatever its reference count. Its class leaves this to the owner once the last reference is released.".into(),
+            );
+            self.emit(&label, &[obj.ptr(false)], &Abi::void(), "delete a0");
+        }
         self.emit(
             &format!("{name}_at"),
             &[obj.ptr(true), Abi::size()],
@@ -385,12 +405,7 @@ impl<'tu> Generator<'tu> {
             t = t.get_element_type().unwrap();
         }
         let abi = self.ty(t)?;
-        let native = cpp_name(t);
-        let plain = if is_math(&native) || is_id(&native) {
-            self.value(t)
-        } else {
-            None
-        };
+        let plain = primitive(&cpp_name(t));
         let borrow = plain.is_none() && matches!(t.get_kind(), T::Record | T::LValueReference);
         if !global {
             args.push(owner.ptr(!borrow || t.is_const_qualified()));
@@ -499,9 +514,7 @@ impl<'tu> Generator<'tu> {
             let class = e.get_semantic_parent().unwrap().get_type().unwrap();
             match self.plain_param(class, "a0", Use::default()) {
                 Some((plain, value))
-                    if e.is_const_method()
-                        && !borrowed
-                        && (is_math(&owner.cpp) || is_id(&owner.cpp)) =>
+                    if e.is_const_method() && !borrowed && primitive(&owner.cpp).is_some() =>
                 {
                     args.push(plain);
                     receiver = format!("{value}.");
@@ -576,9 +589,9 @@ impl<'tu> Generator<'tu> {
                     .or_default()
                     .push((suffix, e));
             }
-            if is_id(&owner.cpp) {
-                let body = format!("return store<uint32_t>({}({params}))", owner.cpp);
-                (Abi::id(), body, "Value")
+            if let Some(Value { abi, .. }) = id(&owner.cpp) {
+                let body = format!("return store<{}>({}({params}))", abi.cpp, owner.cpp);
+                (abi, body, "Value")
             } else {
                 (
                     owner.owned(),

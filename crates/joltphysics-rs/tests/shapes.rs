@@ -219,3 +219,32 @@ fn tapered_shapes_preserve_the_sign_of_the_mass_offset() {
     let sphere = Shape::tapered_capsule(0.5, 2., 0.25).unwrap();
     assert_eq!(sphere.center_of_mass()[1], 0.5);
 }
+
+#[test]
+fn only_an_unshared_simple_shape_takes_a_material() {
+    let sphere = Shape::sphere(1.).unwrap();
+    assert!(sphere.clone().with_material(1).is_err());
+    let offset = sphere.offset_center_of_mass([1., 0., 0.]).unwrap();
+    // The offset shape still holds the sphere after this handle is gone.
+    assert!(sphere.with_material(1).is_err());
+    assert!(offset.with_material(1).is_err());
+
+    let shape = Shape::sphere(1.).unwrap().with_material(1).unwrap();
+    assert!(shape.with_material(2).is_ok());
+    let plane = Shape::plane([0., 1., 0.], 0., 10.).unwrap();
+    assert!(plane.with_material(u32::MAX).is_ok());
+}
+
+#[test]
+fn a_mesh_holds_up_to_32_materials() {
+    let vertices: Vec<_> = (0..99_u8)
+        .map(|i| [f32::from(i / 3), f32::from(i % 3 / 2), f32::from(i % 3 % 2)])
+        .collect();
+    let triangles: Vec<_> = (0..33).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+    let mesh = |materials: &[u32]| Shape::mesh_with_materials(&vertices, &triangles, materials);
+    let mut materials: Vec<_> = (0..33).map(|i| 1000 * i).collect();
+    assert!(matches!(mesh(&materials), Err(ShapeError::InvalidInput(_))));
+    assert!(mesh(&materials[..32]).is_err());
+    materials[32] = 0;
+    assert!(mesh(&materials).is_ok());
+}

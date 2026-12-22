@@ -15,6 +15,7 @@ pub struct WorldState {
     structure: Option<u64>,
     retired: HashMap<u32, u8>,
     recheck: Recheck,
+    filter_version: u64,
     // The shapes of the characters, which can change as they crouch.
     shapes: Vec<crate::Shape>,
 }
@@ -98,6 +99,7 @@ impl WorldState {
             structure: None,
             retired: HashMap::new(),
             recheck: Recheck::None,
+            filter_version: 0,
             shapes: Vec::new(),
         }
     }
@@ -135,6 +137,7 @@ impl World {
             self.recheck = Recheck::All;
         }
         state.recheck = self.recheck;
+        state.filter_version = self.filter_version;
         state.shapes.clear();
         let shapes = self.characters.iter().map(|entry| entry.shape.clone());
         state.shapes.extend(shapes);
@@ -184,7 +187,12 @@ impl World {
         // state was saved.
         self.epoch = self.epoch.wrapping_add(1);
         self.retired.clone_from(&state.retired);
-        self.recheck = state.recheck;
+        // Another filter decided on the restored contacts if it changed since.
+        self.recheck = if state.filter_version == self.filter_version {
+            state.recheck
+        } else {
+            Recheck::All
+        };
         Ok(())
     }
 }

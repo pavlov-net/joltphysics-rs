@@ -47,6 +47,11 @@ fn main() {
         "Jolt source missing at {}. Run git submodule update --init --recursive or set JOLT_PHYSICS_DIR",
         source.display()
     );
+    // Apps that run Jolt's compute shaders compile them for their own device.
+    println!(
+        "cargo::metadata=shaders={}",
+        source.join("Jolt/Shaders").display()
+    );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo::rerun-if-changed=CMakeLists.txt");
     println!("cargo::rerun-if-changed=compat.cmake");

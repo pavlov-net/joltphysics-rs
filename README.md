@@ -2,14 +2,13 @@
 
 Rust bindings for [Jolt Physics 5.7.0](https://github.com/jrouwe/JoltPhysics/releases/tag/v5.7.0).
 The safe API covers rigid and soft bodies, collision queries, joints with motors, vehicles, ragdolls, virtual characters,
-saved states and CPU hair simulation.
-Everything else, such as serialization and physics materials, is available through [`jolt::sys`](#raw-bindings).
+saved states and hair simulation on your GPU.
+Everything else, such as serialization, is available through [`jolt::sys`](#raw-bindings).
 
 ## Installation
 
-```toml
-[dependencies]
-joltphysics-rs = "0.1"
+```sh
+cargo add joltphysics-rs
 ```
 
 Import the crate as `jolt`. The crates include Jolt's source and build it locally.
@@ -49,14 +48,30 @@ Call `world.remove(&ball)` to remove it.
 - [Height fields, ray casts and shape sweeps](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/terrain.rs)
 - [Hair simulation](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/hair.rs)
 
-CPU hair collides with convex hulls. Use `CpuHair::with_layer` to select a collision layer.
-
 To run an example from a checkout, initialize the submodule first.
 
 ```sh
 git submodule update --init --recursive
 cargo run --example terrain
 ```
+
+## Hair
+
+A `Groom` describes strands of hair, how they move and the scalp they grow from. Hair collides with convex hulls.
+
+`GpuHair` simulates it with your own renderer. Implement `ComputeDevice` to create shaders and buffers.
+Each step then returns the dispatches to record in your command buffer.
+Your build script finds the HLSL sources of the shaders in the directory that the environment variable
+`DEP_JOLT_RS_SHADERS` names.
+
+`CpuHair` runs the same shaders on the calling thread, for tests and small grooms.
+
+## Threads and memory
+
+A step runs on the calling thread by default. Set `WorldSettings::workers` to let more threads help. A world can start
+its own with `Workers::Threads`, or use the thread pool of your application with `Workers::Pool`.
+
+Jolt allocates memory with Rust's global allocator.
 
 ## Cargo features
 
@@ -68,7 +83,7 @@ cargo run --example terrain
 | `cross-platform-deterministic` | Enables Jolt's deterministic floating-point settings. |
 | `debug-renderer` | Captures debug geometry with `World::debug_draw`. |
 | `asserts` | Enables Jolt's C++ assertions. |
-| `vulkan`, `dx12`, `metal` | Enable GPU compute backends. Each requires the corresponding SDK and shader tools. GPU execution is untested. |
+| `vulkan`, `dx12`, `metal` | Build Jolt's own GPU compute backends, for use through `jolt::sys`. `GpuHair` doesn't need them. Each requires the corresponding SDK and shader tools. They are untested. |
 
 ## Performance
 
@@ -89,6 +104,10 @@ Vectors, quaternions and matrices are Rust arrays, so calls need no temporary C+
 last parameter in functions that end in `_into`. `BodyID` and `SubShapeID` are plain `u32` values.
 Each plain struct, such as `BodyCreationSettings`, has a Rust copy with the same fields, named `BodyCreationSettingsData`.
 Fill it from `defaults` or `read`, then turn it into a C++ object with `create`, or change one with `_write`.
+
+To subclass a C++ class, such as `ContactListener`, `JobSystemWithBarrier` or `ComputeSystem`, fill in its struct of
+callbacks, such as `ContactListenerCallbacks`, and pass it to the function that ends in `_from_callbacks`.
+A `Drop` callback runs once Jolt has released the object.
 
 Keep callback data alive until the callback is unregistered and all calls have returned.
 Never unwind across the C++ boundary.

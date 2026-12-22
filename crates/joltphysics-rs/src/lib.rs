@@ -3,15 +3,21 @@
 //! Positions and lengths use meters, time uses seconds, and Y points up.
 
 mod body;
+mod callbacks;
 mod character;
+mod compute;
 mod contact;
 #[cfg(feature = "debug-renderer")]
 mod debug;
+mod filter;
+mod groom;
 mod group;
 mod hair;
 mod handles;
+mod jobs;
 mod joint;
 mod math;
+mod memory;
 mod motor;
 mod path;
 mod query;
@@ -25,6 +31,7 @@ mod world;
 
 pub use body::{Activation, Fluid, MotionQuality};
 pub use character::{CharacterId, CharacterSettings, GroundState};
+pub use compute::{Access, Binding, BufferInfo, BufferUsage, ComputeDevice, Dispatch};
 pub use contact::{
     Contact, ContactCandidate, ContactListener, ContactSettings, ContactValidation, RemovedContact,
 };
@@ -33,9 +40,15 @@ pub use debug::{
     DebugConstraintColor, DebugDrawSettings, DebugFrame, DebugLine, DebugShapeColor, DebugText,
     DebugTriangle,
 };
+pub use filter::ShapePart;
+pub use groom::{
+    Groom, GroomSettings, HairError, HairGradient, HairMaterial, HairVertex, JointWeight, Scalp,
+    ScalpSkin,
+};
 pub use group::{CollisionGroup, GroupFilter};
-pub use hair::{CpuHair, HairError};
-pub use joint::{Joint, JointId, JointLimits, SwingShape};
+pub use hair::{CpuHair, GpuGroom, GpuHair, HairShaders, StepError};
+pub use jobs::{Spawner, Workers};
+pub use joint::{Joint, JointFrame, JointId, JointLimits, SwingShape};
 pub use joltphysics_sys as sys;
 pub use motor::{JointAxis, JointImpulse, JointTarget, Motor, MotorMode, Spring};
 pub use path::{JointPath, PathPoint, PathRotation, PathSettings};
@@ -53,7 +66,9 @@ pub use vehicle::{
     AntiRollBar, Differential, Drive, Engine, Lean, Track, Transmission, VehicleId,
     VehicleSettings, Wheel, WheelCollision, WheelContact, WheelState,
 };
-pub use world::{BodyId, BodySettings, DegreesOfFreedom, Error, Motion, World, WorldSettings};
+pub use world::{
+    BodyId, BodySettings, DegreesOfFreedom, Error, Inertia, Motion, World, WorldSettings,
+};
 
 /// The native object layer. The `object-layer-u32` feature widens it for the entire
 /// dependency graph.
@@ -89,7 +104,8 @@ pub type Rotation = [f32; 4];
 #[cfg(not(feature = "glam"))]
 pub type Vector = [f32; 3];
 
-/// Register the allocator, physics types and hair types once per process.
+/// Register the allocator, physics types and hair types once per process. Jolt then allocates
+/// through Rust's global allocator.
 /// Safe constructors do this automatically. Call this before using raw bindings directly.
 pub fn initialize() {
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -97,7 +113,7 @@ pub fn initialize() {
     // SAFETY: `Once` runs this a single time, before the safe API uses Jolt.
     INIT.call_once(|| unsafe {
         sys::install_trace_handler();
-        sys::RegisterDefaultAllocator();
+        memory::register();
         assert!(
             sys::VerifyJoltVersionID(),
             "mismatched Jolt build configuration"
