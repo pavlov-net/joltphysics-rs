@@ -66,6 +66,27 @@ unsafe extern "C" fn can_collide(
     }
 }
 
+/// Saves a filter of Jolt's own, because Jolt couldn't load this one.
+unsafe extern "C" fn save(data: *mut c_void, stream: *mut StreamOut) {
+    // SAFETY: Jolt passes a live stream, and the native filter keeps the pairs alive.
+    unsafe {
+        let pairs = &*data.cast::<Pairs>();
+        if pairs.members > 1 << 16 {
+            // The table would be too large. Jolt reports an error when it loads an unknown type.
+            let unknown = 0_u32;
+            StreamOut_WriteBytes(stream, (&raw const unknown).cast(), 4);
+            return;
+        }
+        let table = GroupFilterTable_new_u32(pairs.members);
+        for (key, collides) in &pairs.listed {
+            if !collides.load(Ordering::Relaxed) {
+                GroupFilterTable_DisableCollision(table.as_ptr(), (key >> 32) as u32, *key as u32);
+            }
+        }
+        GroupFilterTable_SaveBinaryState(table.as_ptr(), stream);
+    }
+}
+
 impl fmt::Debug for GroupFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GroupFilter")
@@ -97,7 +118,7 @@ impl GroupFilter {
                 Arc::into_raw(Arc::clone(&pairs)).cast_mut().cast(),
                 &GroupFilterCallbacks {
                     CanCollide: can_collide,
-                    SaveBinaryState: None,
+                    SaveBinaryState: Some(save),
                     RestoreBinaryState: None,
                     Drop: Some(release::<Pairs>),
                 },

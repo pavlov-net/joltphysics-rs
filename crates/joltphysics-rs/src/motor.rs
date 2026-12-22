@@ -364,8 +364,9 @@ impl World {
     /// Changes how far a joint can move, and wakes its bodies. The ranges are those of the
     /// [`crate::Joint`] that created it.
     ///
-    /// Hinges and sliders need zero in the new range. If the first range didn't include zero (see
-    /// [`Self::add_joint_with_frames`]), they need the middle of that range instead.
+    /// The new range of a hinge or slider must include zero, and stop at half a turn to each side of
+    /// it for a hinge. If the first range didn't, this holds for its middle instead of zero, as
+    /// [`Self::add_joint_with_frames`] explains.
     ///
     /// For a swing-twist joint, `Twist` sets the range of the twist and `Swing` isn't supported. For
     /// six degrees of freedom with [`crate::SwingShape::Cone`], the limits around Y and Z must be
@@ -412,22 +413,12 @@ impl World {
                 (Native::SixDof(c), _) => {
                     let axis = axis.six_dof().ok_or(Error::InvalidJoint)?.0 as usize;
                     let limits = limits.six_dof(axis)?;
-                    let JointLimits { min, max } = limits;
-                    if axis < 3 {
-                        let joint = self.joints.get_mut(id).expect("checked joint");
-                        let mut all = joint.translation_limits();
-                        all[axis] = limits;
-                        joint.limit_translation(all);
-                    } else {
-                        if axis > 3 && min != -max && swing_shape(c) == ESwingType::Cone {
-                            return Err(Error::InvalidValue);
-                        }
-                        let mut low = read(|v| SixDOFConstraint_GetRotationLimitsMin_into(c, v));
-                        let mut high = read(|v| SixDOFConstraint_GetRotationLimitsMax_into(c, v));
-                        low[axis - 3] = min;
-                        high[axis - 3] = max;
-                        SixDOFConstraint_SetRotationLimits(c, &raw const low, &raw const high);
-                    }
+                    let cone = axis > 3 && swing_shape(c) == ESwingType::Cone;
+                    check(!cone || limits.min == -limits.max)?;
+                    let joint = self.joints.get_mut(id).expect("checked joint");
+                    let mut all = joint.limits;
+                    all[axis] = limits;
+                    joint.limit_axes(all);
                 }
                 _ => return Err(Error::InvalidJoint),
             }

@@ -229,7 +229,9 @@ fn a_joint_between_frames_takes_any_range() -> Result<(), Error> {
             Ok(())
         };
         settles(&mut world, 1.)?;
+        // Towards zero.
         world.set_joint_motor(&joint, main, MotorMode::Position, Motor::default())?;
+        settles(&mut world, 1.)?;
         world.set_joint_target(&joint, JointTarget::Position(1.75))?;
         settles(&mut world, 1.75)?;
         world.set_joint_limits(&joint, main, JointLimits::new(0.5, 1.6))?;
@@ -274,6 +276,14 @@ fn a_joint_holds_an_axis_at_any_value() -> Result<(), Error> {
     // A quarter turn around X, then one around Z.
     assert_near(world.joint_rotation(&joint).unwrap().into(), [0.5; 4]);
     assert_near(world.position(&body).into(), [0., 1., 0.]);
+
+    // Swings around both axes don't twist.
+    world.set_joint_limits(&joint, JointAxis::RotationX, held(0.))?;
+    world.set_joint_limits(&joint, JointAxis::RotationY, held(FRAC_PI_2))?;
+    run(&mut world, 240)?;
+    let [x, others @ ..]: [f32; 4] = world.joint_rotation(&joint).unwrap().into();
+    assert_near([x], [0.]);
+    assert_near(others, [1. / 3f32.sqrt(); 3]);
     Ok(())
 }
 

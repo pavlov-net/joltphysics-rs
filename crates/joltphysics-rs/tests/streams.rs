@@ -1,6 +1,6 @@
 //! Serialization through raw streams.
 
-use jolt::{initialize, sys::*};
+use jolt::{BodySettings, Motion, Shape, World, initialize, sys::*};
 
 #[test]
 fn object_streams_detect_format_and_retain_the_deserialized_settings() {
@@ -82,19 +82,29 @@ fn nonvirtual_object_stream_roots_require_the_concrete_type() {
 }
 
 #[test]
-fn physics_scene_binary_round_trip_preserves_shared_shapes() {
-    initialize();
+fn physics_scene_binary_round_trip_preserves_shared_shapes_and_filters() {
+    let mut world = World::new();
+    {
+        let shape = Shape::sphere(1.25).unwrap();
+        let filter = jolt::GroupFilter::new(3, &[(0, 1), (0, 2)]).unwrap();
+        for (member, friction) in [(0, 0.125), (1, 0.5), (2, 0.75)] {
+            let mut settings = BodySettings::new([0.; 3], Motion::Dynamic);
+            settings.friction = friction;
+            let body = world.add_body(&shape, settings).unwrap();
+            let group = jolt::CollisionGroup {
+                filter: filter.clone(),
+                group: 0,
+                member,
+            };
+            world.set_collision_group(&body, Some(&group)).unwrap();
+        }
+        filter.set_collides(0, 2, true).unwrap();
+    }
     // SAFETY: Jolt is initialized, and each object outlives its use here.
     unsafe {
         let bytes = {
-            let shape = jolt::Shape::sphere(1.25).unwrap();
             let scene = PhysicsScene_new();
-            let settings = BodyCreationSettings_new();
-            BodyCreationSettings_SetShape(settings.as_ptr(), shape.as_raw());
-            for friction in [0.125, 0.75] {
-                BodyCreationSettings_set_mFriction(settings.as_ptr(), friction);
-                PhysicsScene_AddBody(scene.as_ptr(), settings.as_ptr());
-            }
+            PhysicsScene_FromPhysicsSystem(scene.as_ptr(), world.as_raw());
             let output = OutputStream_new();
             let writer = StreamOutWrapper_new(OutputStream_as_ostream(output.as_ptr()));
             PhysicsScene_SaveBinaryState(
@@ -113,14 +123,16 @@ fn physics_scene_binary_round_trip_preserves_shared_shapes() {
             PhysicsScene_sRestoreFromBinaryState(StreamInWrapper_as_StreamIn(reader.as_ptr()));
         assert!(Result_Ref_PhysicsScene_IsValid(result.as_ptr()));
         let scene = Result_Ref_PhysicsScene_Get(result.as_ptr());
-        assert_eq!(PhysicsScene_GetNumBodies(scene), 2);
+        assert_eq!(PhysicsScene_GetNumBodies(scene), 3);
         let bodies = PhysicsScene_GetBodies_const(scene);
-        let first = Array_BodyCreationSettings_index_const(bodies, 0);
-        let second = Array_BodyCreationSettings_index_const(bodies, 1);
-        assert_eq!(BodyCreationSettings_mFriction(first), 0.125);
-        assert_eq!(BodyCreationSettings_mFriction(second), 0.75);
-        let shape = BodyCreationSettings_GetShape(first);
-        assert!(!shape.is_null());
-        assert_eq!(shape, BodyCreationSettings_GetShape(second));
+        let bodies = [0, 1, 2].map(|i| Array_BodyCreationSettings_index_const(bodies, i));
+        let frictions = bodies.map(|body| BodyCreationSettings_mFriction(body));
+        assert_eq!(frictions, [0.125, 0.5, 0.75]);
+        let shapes = bodies.map(|body| BodyCreationSettings_GetShape(body));
+        assert!(!shapes[0].is_null());
+        assert_eq!(shapes, [shapes[0]; 3]);
+        let [a, b, c] = bodies.map(|body| BodyCreationSettings_mCollisionGroup_const(body));
+        assert!(!CollisionGroup_CanCollide(a, b));
+        assert!(CollisionGroup_CanCollide(a, c));
     }
 }
