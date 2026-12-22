@@ -844,10 +844,9 @@ pub(crate) struct JointEntry {
     pub(crate) native: Native,
     /// What a hinge or slider measures at Jolt's zero.
     pub(crate) origin: f32,
-    /// Those of a joint with six degrees of freedom.
-    pub(crate) limits: [JointLimits; 6],
-    /// Where a joint with six degrees of freedom holds its translation, if it holds all of it.
-    held: [f32; 3],
+    /// Where a joint with six degrees of freedom holds all of its translation, and all of its
+    /// rotation, if its native limits say something else.
+    held: [Option<[f32; 3]>; 2],
 }
 
 /// The angles that Jolt takes if all of the rotation is held: around X, then Y, then Z. The limits
@@ -865,30 +864,51 @@ fn euler_angles([twist, y, z]: [f32; 3]) -> [f32; 3] {
 }
 
 impl JointEntry {
-    /// Limits a joint with six degrees of freedom, in the order of [`Joint::SixDof`].
-    pub(crate) fn limit_axes(&mut self, limits: [JointLimits; 6]) {
+    /// The limits of a joint with six degrees of freedom: its translation, or its rotation.
+    pub(crate) fn axis_limits(&self, turns: bool) -> [JointLimits; 3] {
         let Native::SixDof(joint) = self.native else {
             unreachable!("only such joints have six limits");
         };
-        let ends = |first: usize| {
-            let limits: [JointLimits; 3] = std::array::from_fn(|i| limits[first + i]);
-            [limits.map(|l| l.min), limits.map(|l| l.max)]
+        if let Some(held) = self.held[usize::from(turns)] {
+            return held.map(|value| JointLimits::new(value, value));
+        }
+        std::array::from_fn(|i| {
+            let axis = SixDOFConstraintSettings_EAxis((i + 3 * usize::from(turns)) as _);
+            // SAFETY: A stored entry has a live constraint.
+            unsafe {
+                JointLimits::new(
+                    SixDOFConstraint_GetLimitsMin(joint, axis),
+                    SixDOFConstraint_GetLimitsMax(joint, axis),
+                )
+            }
+        })
+    }
+
+    /// Sets what [`Self::axis_limits`] returns.
+    pub(crate) fn limit_axes(&mut self, turns: bool, limits: [JointLimits; 3]) {
+        let Native::SixDof(joint) = self.native else {
+            unreachable!("only such joints have six limits");
         };
-        let [low, high] = ends(0);
+        let [low, high] = [limits.map(|l| l.min), limits.map(|l| l.max)];
+        let held = (low == high).then_some(low);
+        if turns {
+            let held = held.filter(|[_, y, z]| *y != 0. && *z != 0.);
+            let [low, high] = held.map_or([low, high], |held| [euler_angles(held); 2]);
+            // SAFETY: A stored entry has a live constraint. Jolt copies the values.
+            unsafe { SixDOFConstraint_SetRotationLimits(joint, &raw const low, &raw const high) };
+            self.held[1] = held;
+            return;
+        }
         // Where all of the translation is held, Jolt turns the first body about the attachment
         // itself instead of the point that the limits give. So the attachment moves there until an
         // axis is released.
-        let held = if low == high { low } else { [0.; 3] };
-        let [mut low_turn, mut high_turn] = ends(3);
-        if low_turn == high_turn && low_turn[1] != 0. && low_turn[2] != 0. {
-            low_turn = euler_angles(low_turn);
-            high_turn = low_turn;
-        }
-        // SAFETY: A stored entry has a live constraint. Jolt copies the values.
+        let held = held.filter(|held| *held != [0.; 3]);
+        let [from, to] = [self.held[0], held].map(Option::unwrap_or_default);
+        // SAFETY: As above.
         unsafe {
             let frame = read(|m| SixDOFConstraint_GetConstraintToBody1Matrix_into(joint, m));
             // Jolt subtracts this from the attachment.
-            let back = delta(self.held, held);
+            let back = delta(from, to);
             let back = std::array::from_fn(|row| {
                 (0..3)
                     .map(|column| frame[4 * column + row] * back[column])
@@ -896,12 +916,10 @@ impl JointEntry {
             });
             let first = self.first.body.bits();
             Constraint_NotifyShapeChanged(self.constraint(), first, &raw const back);
-            let [low, high] = [low, high].map(|ends| delta(ends, held));
+            let [low, high] = [low, high].map(|ends| delta(ends, to));
             SixDOFConstraint_SetTranslationLimits(joint, &raw const low, &raw const high);
-            SixDOFConstraint_SetRotationLimits(joint, &raw const low_turn, &raw const high_turn);
         }
-        self.held = held;
-        self.limits = limits;
+        self.held[0] = held;
     }
 
     fn constraint(&self) -> *mut Constraint {
@@ -944,22 +962,14 @@ impl Joints {
                 joint,
                 native,
                 origin: 0.,
-                limits: [JointLimits::FREE; 6],
-                held: [0.; 3],
+                held: [None; 2],
             }
         }));
-        if let Native::SixDof(joint) = native {
-            let limits = std::array::from_fn(|axis| {
-                let axis = SixDOFConstraintSettings_EAxis(axis as _);
-                // SAFETY: The caller supplies a live constraint.
-                unsafe {
-                    JointLimits::new(
-                        SixDOFConstraint_GetLimitsMin(joint, axis),
-                        SixDOFConstraint_GetLimitsMax(joint, axis),
-                    )
-                }
-            });
-            self.get_mut(&id).expect("new joint").limit_axes(limits);
+        if matches!(native, Native::SixDof(_)) {
+            let entry = self.get_mut(&id).expect("new joint");
+            for turns in [false, true] {
+                entry.limit_axes(turns, entry.axis_limits(turns));
+            }
         }
         id
     }

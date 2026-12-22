@@ -12,6 +12,9 @@ use std::{
 
 /// Decides which members of a group collide with each other. Clones are the same filter.
 /// Bodies in different groups always collide, if their layers do.
+///
+/// A scene that Jolt saves with `SaveBinaryState` keeps a filter of up to 65,536 members, as a
+/// `GroupFilterTable`. Jolt's object streams leave it out.
 #[derive(Clone)]
 pub struct GroupFilter(Arc<Filter>);
 

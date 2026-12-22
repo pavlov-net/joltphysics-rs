@@ -416,9 +416,9 @@ impl World {
                     let cone = axis > 3 && swing_shape(c) == ESwingType::Cone;
                     check(!cone || limits.min == -limits.max)?;
                     let joint = self.joints.get_mut(id).expect("checked joint");
-                    let mut all = joint.limits;
-                    all[axis] = limits;
-                    joint.limit_axes(all);
+                    let mut all = joint.axis_limits(axis >= 3);
+                    all[axis % 3] = limits;
+                    joint.limit_axes(axis >= 3, all);
                 }
                 _ => return Err(Error::InvalidJoint),
             }
