@@ -264,7 +264,7 @@ impl<'a> Query<'a> {
         self.world.assert_query_available();
         let mut settings = self.settings;
         if let Some(body) = self.excluded {
-            settings.excluded = self.world.bits(body);
+            settings.excluded = self.world.id(body);
         }
         settings
     }

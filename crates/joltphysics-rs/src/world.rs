@@ -1,6 +1,6 @@
 use crate::{
     Activation, MotionQuality, ObjectLayer, Position, Real, Rotation, ShapeError, Vector,
-    math::{NativePosition, make_position, nonnegative, read, set_position},
+    math::{invertible, nonnegative, read},
     sys::*,
 };
 use std::{
@@ -66,6 +66,14 @@ pub enum Error {
     InvalidMesh,
     /// The shape itself could not be created.
     Shape(ShapeError),
+    /// A joint is missing, or its type doesn't support the operation.
+    InvalidJoint,
+    /// A ragdoll was removed or belongs to another world.
+    InvalidRagdoll,
+    /// A saved state doesn't match the world.
+    InvalidState,
+    /// A vehicle is missing, or its type doesn't support the operation.
+    InvalidVehicle,
     /// The world already holds its maximum number of bodies.
     BodyLimit,
     /// The duration or number of substeps is out of range.
@@ -87,6 +95,10 @@ impl fmt::Display for Error {
             Self::InvalidShape => "shape is unsuitable for this body or character",
             Self::InvalidMesh => "invalid soft body geometry or inverse mass",
             Self::Shape(error) => return error.fmt(f),
+            Self::InvalidJoint => "joint is missing or doesn't support this operation",
+            Self::InvalidRagdoll => "ragdoll was removed or belongs to another world",
+            Self::InvalidState => "saved state doesn't match the world",
+            Self::InvalidVehicle => "vehicle is missing or doesn't support this operation",
             Self::BodyLimit => "world has no remaining body slots",
             Self::InvalidTimeStep => "invalid time step or substep count",
             Self::Update(flags) => return write!(f, "Jolt update reported {flags:?}"),
@@ -113,18 +125,13 @@ struct BodyHandle {
 }
 
 impl BodyId {
-    /// Borrows the native ID until the last clone of this handle is dropped.
-    pub fn as_raw(&self) -> *const BodyID {
-        // The bridge asserts that BodyID holds just these 32 bits.
-        ptr::from_ref(&self.0.bits).cast()
-    }
-
     /// Slot number, reused after removal.
     pub fn index(&self) -> u32 {
         self.0.index
     }
 
-    /// Native slot and sequence number. Jolt's sequence wraps after 256 uses.
+    /// The native ID, which combines the slot and a sequence number. Jolt's sequence wraps after
+    /// 256 uses.
     pub fn bits(&self) -> u32 {
         self.0.bits
     }
@@ -209,6 +216,62 @@ pub struct BodySettings {
     pub friction: f32,
     /// Bounciness, normally from zero through one.
     pub restitution: f32,
+    /// Initial velocity of the center of mass, in meters per second.
+    pub linear_velocity: Vector,
+    /// Initial angular velocity in radians per second.
+    pub angular_velocity: Vector,
+    /// Fraction of the linear velocity lost per second.
+    pub linear_damping: f32,
+    /// Fraction of the angular velocity lost per second.
+    pub angular_damping: f32,
+    /// Speed limit in meters per second.
+    pub max_linear_velocity: f32,
+    /// Speed limit in radians per second.
+    pub max_angular_velocity: f32,
+    /// Kilograms. None uses the density of the shape. The inertia follows from the shape either way.
+    pub mass: Option<f32>,
+    /// The world axes along and around which a dynamic body can move.
+    pub degrees_of_freedom: DegreesOfFreedom,
+    /// Let a static body become kinematic or dynamic later.
+    pub allow_motion_change: bool,
+    /// Let a kinematic body collide with static and other kinematic bodies. Sensors use this to
+    /// detect them.
+    pub collide_kinematic_vs_non_dynamic: bool,
+    /// Simulate the wobble of a spinning body with uneven inertia, such as a thrown racket.
+    pub gyroscopic_force: bool,
+    /// Avoid collisions with the internal edges of meshes and compounds, at some cost.
+    pub enhanced_internal_edge_removal: bool,
+}
+
+/// The world axes along and around which a dynamic body can move. Combine them with `|`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DegreesOfFreedom(EAllowedDOFs);
+
+impl DegreesOfFreedom {
+    /// Free movement and rotation.
+    pub const ALL: Self = Self(EAllowedDOFs::All);
+    /// Move in the X and Y directions and rotate around Z, as in a 2D game.
+    pub const PLANE_2D: Self = Self(EAllowedDOFs::Plane2D);
+    /// Move along X.
+    pub const TRANSLATION_X: Self = Self(EAllowedDOFs::TranslationX);
+    /// Move along Y.
+    pub const TRANSLATION_Y: Self = Self(EAllowedDOFs::TranslationY);
+    /// Move along Z.
+    pub const TRANSLATION_Z: Self = Self(EAllowedDOFs::TranslationZ);
+    /// Rotate around X.
+    pub const ROTATION_X: Self = Self(EAllowedDOFs::RotationX);
+    /// Rotate around Y.
+    pub const ROTATION_Y: Self = Self(EAllowedDOFs::RotationY);
+    /// Rotate around Z.
+    pub const ROTATION_Z: Self = Self(EAllowedDOFs::RotationZ);
+}
+
+impl std::ops::BitOr for DegreesOfFreedom {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(EAllowedDOFs(self.0.0 | other.0.0))
+    }
 }
 
 impl BodySettings {
@@ -234,6 +297,18 @@ impl BodySettings {
             gravity_factor: 1.,
             friction: 0.2,
             restitution: 0.,
+            linear_velocity: Vector::default(),
+            angular_velocity: Vector::default(),
+            linear_damping: 0.05,
+            angular_damping: 0.05,
+            max_linear_velocity: 500.,
+            max_angular_velocity: 0.25 * std::f32::consts::PI * 60.,
+            mass: None,
+            degrees_of_freedom: DegreesOfFreedom::ALL,
+            allow_motion_change: false,
+            collide_kinematic_vs_non_dynamic: false,
+            gyroscopic_force: false,
+            enhanced_internal_edge_removal: false,
         }
     }
 }
@@ -285,10 +360,25 @@ impl LayerRules {
     }
 }
 
+/// The pairs that the next step must test for collisions, even if the bodies hardly moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    None,
+    /// Those with a body that Jolt has marked.
+    Marked,
+    All,
+}
+
 /// Simulation and removal require exclusive access. Queries use Jolt's locking interfaces.
 pub struct World {
-    // Characters borrow the system, which in turn borrows the filters. Fields drop in order.
+    // Characters and ragdolls borrow the system, which in turn borrows the filters. Fields drop in order.
     pub(crate) characters: crate::handles::Store<crate::character::CharacterEntry>,
+    // The characters that collide with each other refer to this list.
+    pub(crate) crowd: Owned<CharacterVsCharacterCollisionSimple>,
+    pub(crate) ragdolls: crate::handles::Store<crate::ragdoll::RagdollEntry>,
+    pub(crate) ragdoll_bodies: std::collections::HashMap<u32, crate::RagdollId>,
+    pub(crate) next_ragdoll_group: u32,
+    pub(crate) structure: crate::state::Structure,
     system: Owned<PhysicsSystem>,
     _layers: Owned<BroadPhaseLayerInterfaceTable>,
     _pairs: Owned<ObjectLayerPairFilter>,
@@ -298,12 +388,15 @@ pub struct World {
     pub(crate) allocator: Owned<TempAllocator>,
     jobs: Owned<JobSystem>,
     pub(crate) joints: crate::joint::Joints,
+    pub(crate) vehicles: crate::handles::Store<crate::vehicle::VehicleEntry>,
+    pub(crate) vehicle_bodies: std::collections::HashMap<u32, crate::VehicleId>,
     broad_phase_layers: Vec<u8>,
     body_index_mask: u32,
     slots: Box<[OnceLock<BodyId>]>,
     // The contact cache keys manifolds by native slot and wrapping sequence number.
-    epoch: u64,
-    retired: std::collections::HashMap<u32, u8>,
+    pub(crate) epoch: u64,
+    pub(crate) retired: std::collections::HashMap<u32, u8>,
+    pub(crate) recheck: Recheck,
     removals_since_rebuild: usize,
 }
 
@@ -396,30 +489,24 @@ impl World {
                 pairs.as_ptr(),
             );
             let max_jobs = JPH_cMaxPhysicsJobs() as u32;
-            // Both upcast pointers are destroyed through the base class's virtual destructor.
-            let jobs = Owned::from_raw(if settings.worker_threads == 0 {
-                JobSystemSingleThreaded_as_JobSystem(
-                    JobSystemSingleThreaded_new_u32(max_jobs).into_raw(),
-                )
+            let jobs: Owned<JobSystem> = if settings.worker_threads == 0 {
+                JobSystemSingleThreaded_new_u32(max_jobs).upcast()
             } else {
-                JobSystemWithBarrier_as_JobSystem(JobSystemThreadPool_as_JobSystemWithBarrier(
-                    JobSystemThreadPool_new_u32_u32_i32(
-                        max_jobs,
-                        JPH_cMaxPhysicsBarriers() as u32,
-                        i32::from(settings.worker_threads),
-                    )
-                    .into_raw(),
-                ))
-            });
+                JobSystemThreadPool_new_u32_u32_i32(
+                    max_jobs,
+                    JPH_cMaxPhysicsBarriers() as u32,
+                    i32::from(settings.worker_threads),
+                )
+                .upcast::<JobSystemWithBarrier>()
+                .upcast()
+            };
             // Larger requests fall back to the heap.
             let scratch = settings
                 .max_contact_constraints
                 .saturating_mul(SCRATCH_PER_CONTACT)
                 .saturating_add(SCRATCH_BASE)
                 .min(SCRATCH_LIMIT);
-            let allocator = Owned::from_raw(TempAllocatorImplWithMallocFallback_as_TempAllocator(
-                TempAllocatorImplWithMallocFallback_new(scratch).into_raw(),
-            ));
+            let allocator = TempAllocatorImplWithMallocFallback_new(scratch).upcast();
             Ok(Self {
                 system,
                 _layers: layers,
@@ -432,11 +519,19 @@ impl World {
                 jobs,
                 allocator,
                 characters: Default::default(),
+                crowd: CharacterVsCharacterCollisionSimple_new(),
                 joints: Default::default(),
+                vehicles: Default::default(),
+                ragdolls: Default::default(),
+                ragdoll_bodies: Default::default(),
+                next_ragdoll_group: 0,
+                structure: crate::state::Structure::new(),
+                vehicle_bodies: Default::default(),
                 broad_phase_layers: settings.broad_phase_layers,
                 body_index_mask: BodyID_cMaxBodyIndex(),
                 slots: (0..settings.max_bodies).map(|_| OnceLock::new()).collect(),
                 retired: Default::default(),
+                recheck: Recheck::None,
                 removals_since_rebuild: 0,
                 epoch: 0,
             })
@@ -453,12 +548,31 @@ impl World {
 
     /// Sets the acceleration in meters per second squared. Sleeping bodies stay asleep.
     pub fn set_gravity(&mut self, gravity: impl Into<[f32; 3]>) -> Result<(), Error> {
-        let g = vector(gravity)?;
+        let gravity = checked_vector(gravity)?;
         // SAFETY: The system lives as long as this world. Jolt copies the vector.
-        unsafe {
-            PhysicsSystem_SetGravity(self.as_raw(), g.as_ptr());
-        }
+        unsafe { PhysicsSystem_SetGravity(self.as_raw(), &raw const gravity) }
         Ok(())
+    }
+
+    pub(crate) fn max_bodies(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The rigid bodies that are awake, for example to update what moved after a step.
+    pub fn active_bodies(&self) -> impl Iterator<Item = &BodyId> {
+        // SAFETY: The array has a fixed address and room for every body. Only an exclusive borrow
+        // can remove bodies from it, and shared ones append before they raise the count. The
+        // bridge asserts that a BodyID holds just these 32 bits.
+        let active = unsafe {
+            let count = PhysicsSystem_GetNumActiveBodies(self.as_raw(), EBodyType::RigidBody);
+            let ids = PhysicsSystem_GetActiveBodiesUnsafe(self.as_raw(), EBodyType::RigidBody);
+            if count == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(ids.cast::<u32>(), count as usize)
+            }
+        };
+        active.iter().filter_map(|&bits| self.slot(bits))
     }
 
     /// The number of bodies in this world.
@@ -527,18 +641,29 @@ impl World {
         // SAFETY: The world owns every object passed here and is borrowed exclusively. Jolt
         // finishes its jobs before it returns.
         let flags = unsafe {
-            PhysicsSystem_Update(
+            let settings = PhysicsSystem_GetPhysicsSettings(self.as_raw()).cast_mut();
+            let recheck =
+                self.recheck == Recheck::All && PhysicsSettings_mUseBodyPairContactCache(settings);
+            if recheck {
+                PhysicsSettings_set_mUseBodyPairContactCache(settings, false);
+            }
+            let flags = PhysicsSystem_Update(
                 self.as_raw(),
                 seconds,
                 i32::from(steps),
                 self.allocator.as_ptr(),
                 self.jobs.as_ptr(),
-            )
+            );
+            if recheck {
+                PhysicsSettings_set_mUseBodyPairContactCache(settings, true);
+            }
+            flags
         };
         // A zero-duration update rebuilds the broad phase but keeps the contact cache.
         if seconds > 0.0 {
             self.epoch = self.epoch.wrapping_add(1);
             self.retired.clear();
+            self.recheck = Recheck::None;
         }
         if flags == EPhysicsUpdateError::None {
             Ok(())
@@ -567,7 +692,7 @@ impl World {
         let mut rotation = [0.; 4];
         // SAFETY: `id` panics unless the body is live in this world.
         unsafe {
-            BodyInterface_GetPositionAndRotation_components(
+            BodyInterface_GetPositionAndRotation(
                 self.bodies(),
                 self.id(body),
                 &raw mut position,
@@ -610,12 +735,15 @@ impl World {
     /// Resolve an ID reported by a native callback against the current occupants.
     /// Retain the returned handle for later use. Native sequence numbers wrap.
     pub fn body_id_from_bits(&self, bits: u32) -> Option<BodyId> {
+        self.slot(bits).cloned()
+    }
+
+    fn slot(&self, bits: u32) -> Option<&BodyId> {
         let index = bits & self.body_index_mask;
         self.slots
             .get(index as usize)?
             .get()
             .filter(|handle| handle.bits() == bits)
-            .cloned()
     }
 
     /// Returns false for a removed body or a handle from another world.
@@ -631,44 +759,44 @@ impl World {
         if !self.contains(body) {
             return false;
         }
+        if let Some(ragdoll) = self.ragdoll_of(body) {
+            self.release_ragdoll(&ragdoll);
+        }
         self.remove_body_joints(body);
+        if let Some(vehicle) = self.vehicle_of(body) {
+            self.remove_vehicle(&vehicle);
+        }
         let index = body.index();
         // SAFETY: `contains` checked the body, its joints are gone and the world is borrowed
         // exclusively.
         unsafe {
             let interface = self.bodies_mut();
-            BodyInterface_RemoveBody(interface, body.as_raw());
-            let sequence = BodyID_GetSequenceNumber(body.as_raw());
+            BodyInterface_RemoveBody(interface, body.bits());
+            let sequence = BodyID_GetSequenceNumber(body.bits());
             if body.0.epoch != self.epoch {
                 self.retired.insert(index, sequence);
             }
             if self.retired.get(&index) == Some(&sequence.wrapping_add(1)) {
                 // Consume the cached ID while the slot is private. Invalidating the
                 // pair cache alone still lets Jolt reuse the old contact manifold.
-                let detached = BodyInterface_UnassignBodyID(interface, body.as_raw());
+                let detached = BodyInterface_UnassignBodyID(interface, body.bits());
                 let reserved = BodyID_new_u32_u8(index, sequence.wrapping_add(1));
                 assert!(BodyInterface_AssignBodyID_Body_BodyID(
-                    interface,
-                    detached,
-                    reserved.as_ptr()
+                    interface, detached, reserved
                 ));
-                BodyInterface_DestroyBody(interface, reserved.as_ptr());
+                BodyInterface_DestroyBody(interface, reserved);
             } else {
-                BodyInterface_DestroyBody(interface, body.as_raw());
+                BodyInterface_DestroyBody(interface, body.bits());
             }
         }
         self.slots[index as usize].take();
+        self.structure_changed();
         self.record_removal();
         true
     }
 
-    pub(crate) fn id(&self, body: &BodyId) -> *const BodyID {
-        assert!(self.contains(body), "foreign or removed body");
-        body.as_raw()
-    }
-
-    /// Like [Self::id], for native calls that take the ID by value.
-    pub(crate) fn bits(&self, body: &BodyId) -> u32 {
+    /// The native ID of a body that is live in this world.
+    pub(crate) fn id(&self, body: &BodyId) -> u32 {
         assert!(self.contains(body), "foreign or removed body");
         body.bits()
     }
@@ -702,50 +830,16 @@ impl World {
     /// Adds a rigid body. Jolt retains its own reference to the shape.
     pub fn add_body(&self, shape: &crate::Shape, settings: BodySettings) -> Result<BodyId, Error> {
         self.check_layer(settings.layer)?;
-        if settings.motion != Motion::Static {
-            if shape.must_be_static() {
-                return Err(Error::InvalidMotion);
-            }
-            shape.check_mass()?;
-        }
-        // SAFETY: The handle keeps the shape alive.
-        unsafe {
-            Sweep {
-                dynamic: settings.motion == Motion::Dynamic,
-                sensor: settings.sensor,
-                linear_cast: settings.motion_quality == MotionQuality::LinearCast,
-                shape: shape.as_raw(),
-            }
-            .check()?;
-        }
-        if !settings.gravity_factor.is_finite() {
-            return Err(Error::InvalidValue);
-        }
-        check_material(settings.friction)?;
-        check_material(settings.restitution)?;
-        let [px, py, pz] = checked_position(settings.position)?;
-        let [x, y, z, w] = checked_rotation(settings.rotation)?;
+        let data = body_data(shape, &settings)?;
         // SAFETY: Jolt copies the settings and retains the shape. `CreateBody` returns null or a
         // new body.
         unsafe {
-            let native = BodyCreationSettings_new();
-            let s = native.as_ptr();
-            BodyCreationSettings_SetShape(s, shape.as_raw());
-            set_position(BodyCreationSettings_mPosition(s), px, py, pz);
-            Quat_Set(BodyCreationSettings_mRotation(s), x, y, z, w);
-            BodyCreationSettings_set_mMotionType(s, settings.motion.into());
-            BodyCreationSettings_set_mObjectLayer(s, settings.layer);
-            BodyCreationSettings_set_mUserData(s, settings.user_data);
-            BodyCreationSettings_set_mMotionQuality(s, settings.motion_quality.into());
-            BodyCreationSettings_set_mAllowSleeping(s, settings.allow_sleeping);
-            BodyCreationSettings_set_mGravityFactor(s, settings.gravity_factor);
-            BodyCreationSettings_set_mIsSensor(s, settings.sensor);
-            BodyCreationSettings_set_mFriction(s, settings.friction);
-            BodyCreationSettings_set_mRestitution(s, settings.restitution);
+            let native = BodyCreationSettings_from_data(&raw const data);
+            BodyCreationSettings_SetShape(native.as_ptr(), shape.as_raw());
             let interface = self.bodies();
             self.publish(
                 interface,
-                BodyInterface_CreateBody(interface, s),
+                BodyInterface_CreateBody(interface, native.as_ptr()),
                 settings.activation,
             )
         }
@@ -776,23 +870,111 @@ impl World {
         if body.is_null() {
             return Err(Error::BodyLimit);
         }
-        // SAFETY: The body is new, so its slot is free and nothing else can remove it.
+        // SAFETY: The body is new, so nothing else can remove it. Its handle is stored before the
+        // broad phase can return its ID.
         unsafe {
-            let native = Body_GetID(body);
-            let index = BodyID_GetIndex(native);
-            let bits = BodyID_GetIndexAndSequenceNumber(native);
-            let handle = BodyId(Arc::new(BodyHandle {
-                index,
-                bits,
-                epoch: self.epoch,
-            }));
-            self.slots[index as usize]
-                .set(handle.clone())
-                .expect("Jolt allocated an occupied slot");
-            BodyInterface_AddBody(interface, handle.as_raw(), activation.into());
+            let handle = self.register(Body_GetID(body));
+            BodyInterface_AddBody(interface, handle.bits(), activation.into());
             Ok(handle)
         }
     }
+
+    /// Stores the handle of a new body that isn't in the broad phase yet.
+    pub(crate) fn register(&self, bits: u32) -> BodyId {
+        let index = bits & self.body_index_mask;
+        let handle = BodyId(Arc::new(BodyHandle {
+            index,
+            bits,
+            epoch: self.epoch,
+        }));
+        self.slots[index as usize]
+            .set(handle.clone())
+            .expect("Jolt allocated an occupied slot");
+        self.structure_changed();
+        handle
+    }
+}
+
+/// Checks the settings against the shape, and converts them. The caller checks the layer.
+pub(crate) fn body_data(
+    shape: &crate::Shape,
+    settings: &BodySettings,
+) -> Result<BodyCreationSettingsData, Error> {
+    if settings.motion != Motion::Static || settings.allow_motion_change {
+        if shape.must_be_static() {
+            return Err(Error::InvalidMotion);
+        }
+        shape.check_mass()?;
+    }
+    // SAFETY: The handle keeps the shape alive.
+    unsafe {
+        Sweep {
+            dynamic: settings.motion == Motion::Dynamic,
+            sensor: settings.sensor,
+            linear_cast: settings.motion_quality == MotionQuality::LinearCast,
+            shape: shape.as_raw(),
+        }
+        .check()?;
+    }
+    if !settings.gravity_factor.is_finite()
+        || ![
+            settings.linear_damping,
+            settings.angular_damping,
+            settings.max_linear_velocity,
+            settings.max_angular_velocity,
+        ]
+        .into_iter()
+        .all(nonnegative)
+        || settings.mass.is_some_and(|mass| !invertible(mass))
+        || settings.degrees_of_freedom.0 == EAllowedDOFs::None
+    {
+        return Err(Error::InvalidValue);
+    }
+    check_material(settings.friction)?;
+    check_material(settings.restitution)?;
+    // SAFETY: Creating the world registered Jolt's allocator.
+    let mut data = BodyCreationSettingsData {
+        mPosition: checked_position(settings.position)?,
+        mRotation: checked_rotation(settings.rotation)?,
+        mLinearVelocity: limited(settings.linear_velocity, settings.max_linear_velocity)?,
+        mAngularVelocity: limited(settings.angular_velocity, settings.max_angular_velocity)?,
+        mUserData: settings.user_data,
+        mObjectLayer: settings.layer,
+        mMotionType: settings.motion.into(),
+        mAllowedDOFs: settings.degrees_of_freedom.0,
+        mAllowDynamicOrKinematic: settings.allow_motion_change,
+        mIsSensor: settings.sensor,
+        mCollideKinematicVsNonDynamic: settings.collide_kinematic_vs_non_dynamic,
+        mApplyGyroscopicForce: settings.gyroscopic_force,
+        mMotionQuality: settings.motion_quality.into(),
+        mEnhancedInternalEdgeRemoval: settings.enhanced_internal_edge_removal,
+        mAllowSleeping: settings.allow_sleeping,
+        mFriction: settings.friction,
+        mRestitution: settings.restitution,
+        mLinearDamping: settings.linear_damping,
+        mAngularDamping: settings.angular_damping,
+        mMaxLinearVelocity: settings.max_linear_velocity,
+        mMaxAngularVelocity: settings.max_angular_velocity,
+        mGravityFactor: settings.gravity_factor,
+        ..unsafe { BodyCreationSettingsData::defaults() }
+    };
+    if let Some(mass) = settings.mass {
+        data.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+        data.mMassPropertiesOverride.mMass = mass;
+    }
+    Ok(data)
+}
+
+/// Clamps a velocity, because creating a body with one above its limit trips an assertion in Jolt.
+fn limited(velocity: impl Into<[f32; 3]>, max: f32) -> Result<[f32; 3], Error> {
+    let v = checked_vector(velocity)?;
+    // Stay just below the limit, so that rounding can't exceed it.
+    let max = f64::from(max) * (1. - 1e-6);
+    let length = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+    if length <= max {
+        return Ok(v);
+    }
+    Ok(v.map(|x| (f64::from(x) * max / length) as f32))
 }
 
 /// The body state that decides whether Jolt sweeps its shape during a step.
@@ -816,6 +998,14 @@ impl Sweep {
     }
 }
 
+pub(crate) fn check(valid: bool) -> Result<(), Error> {
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidValue)
+    }
+}
+
 pub(crate) fn check_material(value: f32) -> Result<(), Error> {
     if nonnegative(value) {
         Ok(())
@@ -824,16 +1014,10 @@ pub(crate) fn check_material(value: f32) -> Result<(), Error> {
     }
 }
 
-pub(crate) fn quaternion(rotation: impl Into<[f32; 4]>) -> Result<Owned<Quat>, Error> {
-    let [x, y, z, w] = checked_rotation(rotation)?;
-    // SAFETY: The constructor takes plain values.
-    Ok(unsafe { Quat_new_f32_f32_f32_f32(x, y, z, w) })
-}
-
 pub(crate) fn checked_rotation(q: impl Into<[f32; 4]>) -> Result<[f32; 4], Error> {
     let q = q.into();
-    // SAFETY: The components outlive the call.
-    if unsafe { Quat_is_normalized_components(&raw const q) } {
+    let length_squared: f32 = q.iter().map(|x| x * x).sum();
+    if (length_squared - 1.).abs() <= 1e-5 {
         Ok(q)
     } else {
         Err(Error::InvalidRotation)
@@ -849,14 +1033,6 @@ pub(crate) fn checked_position(p: impl Into<[Real; 3]>) -> Result<[Real; 3], Err
     }
 }
 
-pub(crate) fn native_position(
-    position: impl Into<[Real; 3]>,
-) -> Result<Owned<NativePosition>, Error> {
-    let [x, y, z] = checked_position(position)?;
-    // SAFETY: The constructor takes plain values.
-    Ok(unsafe { make_position(x, y, z) })
-}
-
 pub(crate) fn checked_vector(v: impl Into<[f32; 3]>) -> Result<[f32; 3], Error> {
     let v = v.into();
     if v.into_iter().all(f32::is_finite) {
@@ -864,10 +1040,4 @@ pub(crate) fn checked_vector(v: impl Into<[f32; 3]>) -> Result<[f32; 3], Error> 
     } else {
         Err(Error::InvalidValue)
     }
-}
-
-pub(crate) fn vector(v: impl Into<[f32; 3]>) -> Result<Owned<Vec3>, Error> {
-    let [x, y, z] = checked_vector(v)?;
-    // SAFETY: The constructor takes plain values.
-    Ok(unsafe { Vec3_new_f32_f32_f32(x, y, z) })
 }

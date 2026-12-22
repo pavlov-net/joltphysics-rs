@@ -2,7 +2,7 @@
 
 use crate::{
     Activation, BodyId, Error, ObjectLayer, Position, Real, Rotation, Vector, World,
-    math::{nonnegative, set_position, to_array, to_position, to_rotation, to_vector},
+    math::{nonnegative, to_array, to_position, to_rotation, to_vector},
     sys::*,
     world::{MOVING, check_material, checked_position, checked_rotation, checked_vector},
 };
@@ -255,32 +255,32 @@ impl World {
         }
         check_material(settings.friction)?;
         check_material(settings.restitution)?;
-        let [px, py, pz] = checked_position(settings.position)?;
-        let [x, y, z, w] = checked_rotation(settings.rotation)?;
+        let data = SoftBodyCreationSettingsData {
+            mPosition: checked_position(settings.position)?,
+            mRotation: checked_rotation(settings.rotation)?,
+            mObjectLayer: settings.layer,
+            mUserData: settings.user_data,
+            mNumIterations: settings.iterations,
+            mLinearDamping: settings.linear_damping,
+            mMaxLinearVelocity: settings.max_linear_velocity,
+            mFriction: settings.friction,
+            mRestitution: settings.restitution,
+            mPressure: settings.pressure,
+            mGravityFactor: settings.gravity_factor,
+            mVertexRadius: settings.vertex_radius,
+            mUpdatePosition: settings.update_position,
+            mMakeRotationIdentity: settings.make_rotation_identity,
+            mAllowSleeping: settings.allow_sleeping,
+            mFacesDoubleSided: settings.faces_double_sided,
+        };
         // SAFETY: Jolt copies the settings and retains the mesh.
         unsafe {
-            let native = SoftBodyCreationSettings_new();
+            let native = data.create();
             let s = native.as_ptr();
             RefConst_SoftBodySharedSettings_set(
                 SoftBodyCreationSettings_mSettings(s),
                 mesh.as_raw(),
             );
-            set_position(SoftBodyCreationSettings_mPosition(s), px, py, pz);
-            Quat_Set(SoftBodyCreationSettings_mRotation(s), x, y, z, w);
-            SoftBodyCreationSettings_set_mObjectLayer(s, settings.layer);
-            SoftBodyCreationSettings_set_mUserData(s, settings.user_data);
-            SoftBodyCreationSettings_set_mNumIterations(s, settings.iterations);
-            SoftBodyCreationSettings_set_mLinearDamping(s, settings.linear_damping);
-            SoftBodyCreationSettings_set_mMaxLinearVelocity(s, settings.max_linear_velocity);
-            SoftBodyCreationSettings_set_mFriction(s, settings.friction);
-            SoftBodyCreationSettings_set_mRestitution(s, settings.restitution);
-            SoftBodyCreationSettings_set_mPressure(s, settings.pressure);
-            SoftBodyCreationSettings_set_mGravityFactor(s, settings.gravity_factor);
-            SoftBodyCreationSettings_set_mVertexRadius(s, settings.vertex_radius);
-            SoftBodyCreationSettings_set_mUpdatePosition(s, settings.update_position);
-            SoftBodyCreationSettings_set_mMakeRotationIdentity(s, settings.make_rotation_identity);
-            SoftBodyCreationSettings_set_mAllowSleeping(s, settings.allow_sleeping);
-            SoftBodyCreationSettings_set_mFacesDoubleSided(s, settings.faces_double_sided);
             self.insert_soft_body(s, settings.activation)
         }
     }
@@ -305,7 +305,7 @@ impl World {
                 return Err(Error::InvalidMotion);
             }
             SoftBodyMotionProperties_SetPressure(motion, pressure);
-            BodyInterface_ActivateBody(self.bodies_mut(), id.as_raw());
+            BodyInterface_ActivateBody(self.bodies_mut(), id.bits());
         }
         Ok(())
     }

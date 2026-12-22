@@ -116,11 +116,6 @@ fn finite<const N: usize>(values: [f32; N]) -> Result<[f32; N], ShapeError> {
     }
 }
 
-fn vector([x, y, z]: [f32; 3]) -> Owned<Vec3> {
-    // SAFETY: The constructor takes plain values.
-    unsafe { Vec3_new_f32_f32_f32(x, y, z) }
-}
-
 impl Shape {
     unsafe fn retain(shape: *mut sys::Shape) -> Self {
         // SAFETY: The caller supplies a live shape. The handle takes over the reference added here.
@@ -173,9 +168,9 @@ impl Shape {
     pub(crate) fn check_mass(&self) -> Result<(), Error> {
         // SAFETY: The handle keeps the shape alive.
         let valid = *self.0.movable_mass.get_or_init(|| unsafe {
-            let mass = Shape_GetMassProperties(self.as_raw());
-            let kg = MassProperties_mMass(mass.as_ptr());
-            kg > 0. && kg.is_finite() && kg.recip().is_finite()
+            let mut mass = MassPropertiesData::defaults();
+            Shape_GetMassProperties_into(self.as_raw(), &raw mut mass);
+            crate::math::invertible(mass.mMass)
         });
         if valid {
             Ok(())
@@ -195,15 +190,15 @@ impl Shape {
     /// Applies the supplied scale exactly, including reflections where supported.
     /// Jolt checks the scale against the child shape and existing transforms.
     pub fn scaled(&self, scale: impl Into<[f32; 3]>) -> Result<Self, ShapeError> {
-        let scale = vector(finite(scale.into())?);
+        let scale = finite(scale.into())?;
         // SAFETY: The shape and scale are live. The settings copy the scale and retain the shape.
         unsafe {
             // ScaledShapeSettings checks for zero axes but does not check the child.
-            if !Shape_IsValidScale(self.as_raw(), scale.as_ptr()) {
+            if !Shape_IsValidScale(self.as_raw(), &raw const scale) {
                 return Err(InvalidInput("scale is incompatible with this shape"));
             }
             Self::build(
-                || ScaledShapeSettings_new_Shape_Vec3(self.as_raw(), scale.as_ptr()),
+                || ScaledShapeSettings_new_Shape_Vec3(self.as_raw(), &raw const scale),
                 ScaledShapeSettings_Create,
             )
         }
@@ -212,14 +207,14 @@ impl Shape {
     /// Lets Jolt approximate nonuniform scaling, including scales that shear a compound.
     /// Jolt may adjust individual scales and rebuild the shape from its component parts.
     pub fn scaled_approximate(&self, scale: impl Into<[f32; 3]>) -> Result<Self, ShapeError> {
-        let scale = vector(finite(scale.into())?);
+        let scale = finite(scale.into())?;
         // SAFETY: The shape and scale are live during these calls.
         unsafe {
-            if ScaleHelpers_IsZeroScale(scale.as_ptr()) {
+            if ScaleHelpers_IsZeroScale(&raw const scale) {
                 return Err(InvalidInput("scale has a zero axis"));
             }
             // Jolt returns the original pointer for near-identity scales.
-            let scaled = Self::created(Shape_ScaleShape(self.as_raw(), scale.as_ptr()))?;
+            let scaled = Self::created(Shape_ScaleShape(self.as_raw(), &raw const scale))?;
             if scaled.as_raw() == self.as_raw() {
                 Ok(self.clone())
             } else {
@@ -236,15 +231,15 @@ impl Shape {
         rotation: impl Into<[f32; 4]>,
     ) -> Result<Self, ShapeError> {
         let position = finite(translation.into())?;
-        let rotation =
-            world::quaternion(rotation).map_err(|_| InvalidInput("invalid shape orientation"))?;
+        let rotation = world::checked_rotation(rotation)
+            .map_err(|_| InvalidInput("invalid shape orientation"))?;
         // SAFETY: The settings copy the transform and retain the shape.
         unsafe {
             Self::build(
                 || {
                     RotatedTranslatedShapeSettings_new_Vec3_Quat_Shape(
-                        vector(position).as_ptr(),
-                        rotation.as_ptr(),
+                        &raw const position,
+                        &raw const rotation,
                         self.as_raw(),
                     )
                 },
@@ -259,12 +254,7 @@ impl Shape {
         // SAFETY: The settings copy the offset and retain the shape.
         unsafe {
             Self::build(
-                || {
-                    OffsetCenterOfMassShapeSettings_new_Vec3_Shape(
-                        vector(offset).as_ptr(),
-                        self.as_raw(),
-                    )
-                },
+                || OffsetCenterOfMassShapeSettings_new_Vec3_Shape(&raw const offset, self.as_raw()),
                 OffsetCenterOfMassShapeSettings_Create,
             )
         }
@@ -362,9 +352,9 @@ impl Shape {
             Self::build(
                 || {
                     TriangleShapeSettings_new_Vec3_Vec3_Vec3_f32_PhysicsMaterial(
-                        vector(a).as_ptr(),
-                        vector(b).as_ptr(),
-                        vector(c).as_ptr(),
+                        &raw const a,
+                        &raw const b,
+                        &raw const c,
                         convex_radius,
                         ptr::null(),
                     )
@@ -391,7 +381,7 @@ impl Shape {
         unsafe {
             Self::build(
                 || {
-                    let plane = Plane_new_Vec3_f32(vector(normal).as_ptr(), constant);
+                    let plane = Plane_new_Vec3_f32(&raw const normal, constant);
                     PlaneShapeSettings_new_Plane_PhysicsMaterial_f32(
                         plane.as_ptr(),
                         ptr::null(),
@@ -409,7 +399,7 @@ impl Shape {
         // SAFETY: Jolt copies the center of mass.
         unsafe {
             Self::build(
-                || EmptyShapeSettings_new_Vec3(vector(center).as_ptr()),
+                || EmptyShapeSettings_new_Vec3(&raw const center),
                 EmptyShapeSettings_Create,
             )
         }
@@ -446,7 +436,7 @@ impl Shape {
             Self::build(
                 || {
                     BoxShapeSettings_new_Vec3_f32_PhysicsMaterial(
-                        vector(half).as_ptr(),
+                        &raw const half,
                         convex_radius,
                         ptr::null(),
                     )
@@ -586,16 +576,14 @@ impl Shape {
                 CompoundShapeSettings_mSubShapes(compound),
                 parts.len(),
             );
-            let position = Vec3_sZero();
             for part in parts {
-                let [x, y, z] = finite(crate::math::to_array(part.position))?;
-                Vec3_Set(position.as_ptr(), x, y, z);
-                let rotation = world::quaternion(part.rotation)
+                let position = finite(crate::math::to_array(part.position))?;
+                let rotation = world::checked_rotation(part.rotation)
                     .map_err(|_| InvalidInput("invalid child orientation"))?;
                 CompoundShapeSettings_AddShape_Vec3_Quat_Shape_u32(
                     compound,
-                    position.as_ptr(),
-                    rotation.as_ptr(),
+                    &raw const position,
+                    &raw const rotation,
                     part.shape.as_raw(),
                     0,
                 );
@@ -688,8 +676,8 @@ impl Shape {
             let settings =
                 HeightFieldShapeSettings_new_f32_Vec3_Vec3_u32_u8_Array_RefConst_PhysicsMaterial(
                     heights.as_ptr(),
-                    vector(offset).as_ptr(),
-                    vector(scale).as_ptr(),
+                    &raw const offset,
+                    &raw const scale,
                     sample_count,
                     ptr::null(),
                     materials.as_ptr(),

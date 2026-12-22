@@ -95,36 +95,11 @@ impl Generator<'_> {
 
     pub(crate) fn views(&mut self) {
         self.simd_lanes();
-        self.emit(
-            "Quat_is_normalized_components",
-            &[Abi::new("const float *", "*const [f32; 4]")],
-            &Abi::bool(),
-            "return JPH::Quat(a0[0],a0[1],a0[2],a0[3]).IsNormalized()",
-        );
         // The safe layer passes the address of a stored u32 as a BodyID.
         self.cpp.push_str("static_assert(std::is_standard_layout_v<JPH::BodyID> && sizeof(JPH::BodyID) == sizeof(uint32_t) && alignof(JPH::BodyID) == alignof(uint32_t));\n");
-        let real = if self.double {
-            Abi::new("double", "[f64; 3]")
-        } else {
-            Abi::new("float", "[f32; 3]")
-        };
-        self.docs.insert(
-            "BodyInterface_GetPositionAndRotation_components".into(),
-            "BodyInterface::GetPositionAndRotation under one body lock. Writes XYZ, then XYZW."
-                .into(),
-        );
-        self.emit(
-            "BodyInterface_GetPositionAndRotation_components",
-            &[
-                Abi::class("JPH::BodyInterface").ptr(true),
-                Abi::class("JPH::BodyID").ptr(true),
-                real.ptr(false),
-                Abi::new("float", "[f32; 4]").ptr(false),
-            ],
-            &Abi::void(),
-            "JPH::RVec3 p; JPH::Quat q; a0->GetPositionAndRotation(*a1, p, q); a2[0] = p.GetX(); a2[1] = p.GetY(); a2[2] = p.GetZ(); a3[0] = q.GetX(); a3[1] = q.GetY(); a3[2] = q.GetZ(); a3[3] = q.GetW()",
-        );
         self.cpp.push_str("static_assert(sizeof(JPH::Float3) == 3 * sizeof(float) && offsetof(JPH::Float3, x) == 0 && offsetof(JPH::Float3, y) == 4 && offsetof(JPH::Float3, z) == 8);\n");
+        // The safe layer lends the matrices of a pose as arrays. Their only member is the columns.
+        self.cpp.push_str("static_assert(std::is_standard_layout_v<JPH::Mat44> && sizeof(JPH::Mat44) == 16 * sizeof(float));\n");
         self.emit(
             "HairSettings_InitComputeCPU",
             &[
@@ -134,7 +109,7 @@ impl Generator<'_> {
             &Abi::void(),
             "init_hair_cpu(*a0,a1)",
         );
-        self.cpp.push_str("static_assert(offsetof(JPH::Vec3, mF32) == 0 && std::is_same_v<decltype(JPH::Vec3::mF32), float[4]>);\n");
+        self.cpp.push_str("static_assert(offsetof(JPH::Vec3, mF32) == 0 && std::is_same_v<decltype(JPH::Vec3::mF32), float[4]>);\nstatic_assert(offsetof(JPH::DVec3, mF64) == 0 && std::is_same_v<decltype(JPH::DVec3::mF64), double[4]>);\n");
         self.view(
             "SoftBodyVertex",
             &[

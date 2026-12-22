@@ -70,6 +70,10 @@ impl Abi {
     pub(crate) fn size() -> Self {
         Self::new("size_t", "usize")
     }
+    /// Counts and the plain form of IDs.
+    pub(crate) fn id() -> Self {
+        Self::new("uint32_t", "u32")
+    }
     pub(crate) fn user_data() -> Self {
         Self::new("void", "::core::ffi::c_void").ptr(false)
     }

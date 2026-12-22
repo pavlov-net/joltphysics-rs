@@ -1,6 +1,11 @@
 //! Virtual characters.
 
-use jolt::{BodySettings, CharacterSettings, Error, GroundState, Motion, Shape, World};
+#![cfg_attr(
+    not(feature = "glam"),
+    expect(clippy::useless_conversion, reason = "only glam has its own types")
+)]
+
+use jolt::{BodySettings, CharacterSettings, Error, GroundState, Motion, Real, Shape, World};
 
 #[test]
 fn virtual_capsule_lands_and_walks_on_a_floor() -> Result<(), Error> {
@@ -74,4 +79,59 @@ fn removed_characters_cannot_be_updated() {
         .unwrap();
     world.remove_character(&id);
     let _ = world.update_character(&id, 1. / 60.);
+}
+
+#[test]
+fn a_character_crouches_and_only_stands_up_where_it_fits() -> Result<(), Error> {
+    let mut world = World::new();
+    let floor = world.add_box([0., -0.5, 0.], [8., 0.5, 8.], Motion::Static)?;
+    let shelf = world.add_box([0., 2., 0.], [1., 0.5, 1.], Motion::Static)?;
+    let tall = Shape::capsule(0.6, 0.3)?.rotated_translated([0., 0.9, 0.], [0., 0., 0., 1.])?;
+    let short = Shape::capsule(0.2, 0.3)?.rotated_translated([0., 0.5, 0.], [0., 0., 0., 1.])?;
+    let id = world.add_character(&short, CharacterSettings::new([0.; 3]))?;
+    world.refresh_character_contacts(&id);
+    assert_eq!(world.character_ground_body(&id), Some(floor.clone()));
+    assert!(<[_; 3]>::from(world.character_ground_position(&id))[1].abs() < 0.05);
+    assert!(!world.set_character_shape(&id, &tall, 0.05)?);
+    world.remove(&shelf);
+    assert!(world.set_character_shape(&id, &tall, 0.05)?);
+
+    world.set_character_rotation(&id, [0., 1., 0., 0.])?;
+    assert_eq!(
+        <[f32; 4]>::from(world.character_rotation(&id)),
+        [0., 1., 0., 0.]
+    );
+    world.remove(&floor);
+    assert_eq!(world.character_ground_body(&id), None);
+    Ok(())
+}
+
+#[test]
+fn characters_only_block_each_other_when_both_ask_for_it() -> Result<(), Error> {
+    for collide_with_characters in [false, true] {
+        let mut world = World::new();
+        let shape = Shape::capsule(0.5, 0.3)?;
+        let mut add = |x: Real| {
+            world.add_character(
+                &shape,
+                CharacterSettings {
+                    collide_with_characters,
+                    ..CharacterSettings::new([x, 0., 0.])
+                },
+            )
+        };
+        let (walker, other) = (add(0.)?, add(2.)?);
+        world.set_character_velocity(&walker, [2., 0., 0.])?;
+        let walk = |world: &mut World| -> Result<_, Error> {
+            for _ in 0..60 {
+                world.update_character(&walker, 1. / 60.)?;
+            }
+            Ok(<[_; 3]>::from(world.character_position(&walker))[0])
+        };
+        let reached = walk(&mut world)?;
+        assert_eq!(reached < 1.5, collide_with_characters, "{reached}");
+        world.remove_character(&other);
+        assert!(walk(&mut world)? > 2.);
+    }
+    Ok(())
 }

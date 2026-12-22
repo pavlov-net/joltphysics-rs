@@ -1,15 +1,11 @@
 //! Jolt virtual characters are advanced explicitly, independently of the rigid-body step.
 
-#[cfg(jolt_double_precision)]
-use crate::sys::CharacterVirtual_new_CharacterVirtualSettings_DVec3_Quat_PhysicsSystem as create;
-#[cfg(not(jolt_double_precision))]
-use crate::sys::CharacterVirtual_new_CharacterVirtualSettings_Vec3_Quat_PhysicsSystem as create;
 use crate::{
-    Error, ObjectLayer, Position, Real, Rotation, Shape, Vector, World,
+    BodyId, Error, ObjectLayer, Position, Real, Rotation, Shape, Vector, World,
     handles::Handle,
-    math::{nonnegative, read, to_position, to_vector},
+    math::{nonnegative, read, to_position, to_rotation, to_vector},
     sys::*,
-    world::{MOVING, checked_vector, native_position, quaternion, vector},
+    world::{MOVING, checked_position, checked_rotation, checked_vector},
 };
 
 /// What a character is standing on.
@@ -48,6 +44,13 @@ pub struct CharacterSettings {
     pub max_strength: f32,
     /// Avoid collisions with the internal edges of meshes and compounds, at some cost.
     pub enhanced_internal_edge_removal: bool,
+    /// Extended updates move the character by up to this much to keep it on the floor, for example
+    /// when it walks down stairs. Zero disables this.
+    pub stick_to_floor: Vector,
+    /// Extended updates climb steps by up to this much. Zero disables this.
+    pub step_up: Vector,
+    /// Collide with other characters that also set this.
+    pub collide_with_characters: bool,
 }
 
 impl CharacterSettings {
@@ -55,7 +58,7 @@ impl CharacterSettings {
     pub fn new(position: impl Into<[Real; 3]>) -> Self {
         Self {
             position: to_position(position.into()),
-            rotation: crate::math::to_rotation([0., 0., 0., 1.]),
+            rotation: to_rotation([0., 0., 0., 1.]),
             layer: MOVING,
             shape_offset: Vector::default(),
             support_height: None,
@@ -63,6 +66,9 @@ impl CharacterSettings {
             mass: 70.,
             max_strength: 100.,
             enhanced_internal_edge_removal: false,
+            stick_to_floor: to_vector([0., -0.5, 0.]),
+            step_up: to_vector([0., 0.4, 0.]),
+            collide_with_characters: false,
         }
     }
 }
@@ -72,14 +78,43 @@ impl CharacterSettings {
 pub struct CharacterId(Handle);
 
 pub(crate) struct CharacterEntry {
-    character: Owned<CharacterVirtual>,
+    pub(crate) character: Owned<CharacterVirtual>,
+    pub(crate) shape: Shape,
     broad: Owned<DefaultBroadPhaseLayerFilter>,
     objects: Owned<DefaultObjectLayerFilter>,
     bodies: Owned<BodyFilter>,
     shapes: Owned<ShapeFilter>,
-    extended: Owned<CharacterVirtual_ExtendedUpdateSettings>,
-    scratch: Owned<Vec3>,
+    extended: CharacterVirtual_ExtendedUpdateSettingsData,
     min_time_remaining: f32,
+}
+
+impl CharacterEntry {
+    /// Returns false if the shape doesn't fit. The largest float skips that check. The allocator
+    /// must be that of the world.
+    pub(crate) unsafe fn set_shape(
+        &mut self,
+        shape: &Shape,
+        max_penetration: f32,
+        allocator: *mut TempAllocator,
+    ) -> bool {
+        // SAFETY: The entry owns everything else passed here. Jolt retains the shape.
+        let fits = unsafe {
+            CharacterVirtual_SetShape(
+                self.character.as_ptr(),
+                shape.as_raw(),
+                max_penetration,
+                DefaultBroadPhaseLayerFilter_as_const_BroadPhaseLayerFilter(self.broad.as_ptr()),
+                DefaultObjectLayerFilter_as_const_ObjectLayerFilter(self.objects.as_ptr()),
+                self.bodies.as_ptr(),
+                self.shapes.as_ptr(),
+                allocator,
+            )
+        };
+        if fits {
+            self.shape = shape.clone();
+        }
+        fits
+    }
 }
 
 enum Action {
@@ -147,45 +182,58 @@ impl World {
         {
             return Err(Error::InvalidValue);
         }
-        let position = native_position(settings.position)?;
-        let rotation = quaternion(settings.rotation)?;
-        let offset = vector(settings.shape_offset)?;
+        let position = checked_position(settings.position)?;
+        let rotation = checked_rotation(settings.rotation)?;
+        let offset = checked_vector(settings.shape_offset)?;
+        let stick_to_floor = checked_vector(settings.stick_to_floor)?;
+        let step_up = checked_vector(settings.step_up)?;
         // SAFETY: Jolt copies the settings and retains the shape. The world drops its characters
-        // before the system they refer to.
+        // before the system and the list of characters they refer to.
         unsafe {
-            let native = CharacterVirtualSettings_new();
+            let data = CharacterVirtualSettingsData {
+                mMaxSlopeAngle: settings.max_slope_angle,
+                mEnhancedInternalEdgeRemoval: settings.enhanced_internal_edge_removal,
+                mMass: settings.mass,
+                mMaxStrength: settings.max_strength,
+                mShapeOffset: offset,
+                ..CharacterVirtualSettingsData::defaults()
+            };
+            let native = data.create();
             let base = CharacterVirtualSettings_as_CharacterBaseSettings(native.as_ptr());
             RefConst_Shape_set(CharacterBaseSettings_mShape(base), shape.as_raw());
-            CharacterBaseSettings_set_mMaxSlopeAngle(base, settings.max_slope_angle);
-            CharacterBaseSettings_set_mEnhancedInternalEdgeRemoval(
-                base,
-                settings.enhanced_internal_edge_removal,
-            );
             if let Some(y) = settings.support_height {
                 Plane_SetConstant(CharacterBaseSettings_mSupportingVolume(base), -y);
             }
-            CharacterVirtualSettings_set_mMass(native.as_ptr(), settings.mass);
-            CharacterVirtualSettings_set_mMaxStrength(native.as_ptr(), settings.max_strength);
-            Vec3_assign(
-                CharacterVirtualSettings_mShapeOffset(native.as_ptr()),
-                offset.as_ptr(),
-            );
             let system = self.as_raw();
+            let character = CharacterVirtual_new_CharacterVirtualSettings_RVec3_Quat_PhysicsSystem(
+                native.as_ptr(),
+                &raw const position,
+                &raw const rotation,
+                system,
+            );
+            if settings.collide_with_characters {
+                let crowd = self.crowd.as_ptr();
+                CharacterVsCharacterCollisionSimple_Add(crowd, character.as_ptr());
+                CharacterVirtual_SetCharacterVsCharacterCollision(
+                    character.as_ptr(),
+                    CharacterVsCharacterCollisionSimple_as_CharacterVsCharacterCollision(crowd),
+                );
+            }
             let id = self.characters.insert_with(|_| CharacterEntry {
-                character: create(
-                    native.as_ptr(),
-                    position.as_ptr(),
-                    rotation.as_ptr(),
-                    system,
-                ),
+                character,
+                shape: shape.clone(),
                 broad: PhysicsSystem_GetDefaultBroadPhaseLayerFilter(system, settings.layer),
                 objects: PhysicsSystem_GetDefaultLayerFilter(system, settings.layer),
                 bodies: BodyFilter_new(),
                 shapes: ShapeFilter_new(),
-                extended: CharacterVirtual_ExtendedUpdateSettings_new(),
-                scratch: offset,
-                min_time_remaining: CharacterVirtualSettings_mMinTimeRemaining(native.as_ptr()),
+                extended: CharacterVirtual_ExtendedUpdateSettingsData {
+                    mStickToFloorStepDown: stick_to_floor,
+                    mWalkStairsStepUp: step_up,
+                    ..CharacterVirtual_ExtendedUpdateSettingsData::defaults()
+                },
+                min_time_remaining: data.mMinTimeRemaining,
             });
+            self.structure_changed();
             Ok(CharacterId(id))
         }
     }
@@ -197,7 +245,18 @@ impl World {
 
     /// Removes a character. Returns false if it is no longer present.
     pub fn remove_character(&mut self, id: &CharacterId) -> bool {
-        self.characters.remove(&id.0).is_some()
+        let Some(entry) = self.characters.remove(&id.0) else {
+            return false;
+        };
+        // SAFETY: Both objects are live. This has no effect on a character outside the crowd.
+        unsafe {
+            CharacterVsCharacterCollisionSimple_Remove(
+                self.crowd.as_ptr(),
+                entry.character.as_ptr(),
+            );
+        }
+        self.structure_changed();
+        true
     }
 
     fn character(&self, id: &CharacterId) -> *const CharacterVirtual {
@@ -234,12 +293,57 @@ impl World {
         id: &CharacterId,
         position: impl Into<[Real; 3]>,
     ) -> Result<(), Error> {
-        let p = native_position(position)?;
+        let p = checked_position(position)?;
         // SAFETY: `character_mut` returns a live character. Jolt copies the position.
         unsafe {
-            CharacterVirtual_SetPosition(self.character_mut(id).character.as_ptr(), p.as_ptr());
+            CharacterVirtual_SetPosition(self.character_mut(id).character.as_ptr(), &raw const p);
         }
         Ok(())
+    }
+
+    /// World-space orientation of the character.
+    pub fn character_rotation(&self, id: &CharacterId) -> Rotation {
+        // SAFETY: `character` returns a live character.
+        to_rotation(read(|q| unsafe {
+            CharacterVirtual_GetRotation_into(self.character(id), q);
+        }))
+    }
+
+    /// Turns the character about its origin. As with `set_character_position`, this doesn't update
+    /// its contacts.
+    pub fn set_character_rotation(
+        &mut self,
+        id: &CharacterId,
+        rotation: impl Into<[f32; 4]>,
+    ) -> Result<(), Error> {
+        let q = checked_rotation(rotation)?;
+        // SAFETY: `character_mut` returns a live character. Jolt copies the rotation.
+        unsafe {
+            CharacterVirtual_SetRotation(self.character_mut(id).character.as_ptr(), &raw const q);
+        }
+        Ok(())
+    }
+
+    /// Changes the character's shape, for example to crouch. Returns false and keeps the old shape
+    /// if the new one would overlap something by more than `max_penetration` meters. Infinity
+    /// skips this check.
+    pub fn set_character_shape(
+        &mut self,
+        id: &CharacterId,
+        shape: &Shape,
+        max_penetration: f32,
+    ) -> Result<bool, Error> {
+        // SAFETY: The handle keeps the shape alive.
+        if !unsafe { supports_character(shape.as_raw()) } {
+            return Err(Error::InvalidShape);
+        }
+        if max_penetration.is_nan() || max_penetration < 0. {
+            return Err(Error::InvalidValue);
+        }
+        let alloc = self.allocator.as_ptr();
+        let entry = self.character_mut(id);
+        // SAFETY: The allocator belongs to this world.
+        Ok(unsafe { entry.set_shape(shape, max_penetration.min(f32::MAX), alloc) })
     }
 
     /// The velocity used by updates, in meters per second. Collisions don't change it, but an
@@ -257,12 +361,13 @@ impl World {
         id: &CharacterId,
         velocity: impl Into<[f32; 3]>,
     ) -> Result<(), Error> {
-        let [x, y, z] = checked_vector(velocity)?;
-        let entry = self.character_mut(id);
-        // SAFETY: The entry owns both objects. Jolt copies the velocity.
+        let v = checked_vector(velocity)?;
+        // SAFETY: `character_mut` returns a live character. Jolt copies the velocity.
         unsafe {
-            Vec3_Set(entry.scratch.as_ptr(), x, y, z);
-            CharacterVirtual_SetLinearVelocity(entry.character.as_ptr(), entry.scratch.as_ptr());
+            CharacterVirtual_SetLinearVelocity(
+                self.character_mut(id).character.as_ptr(),
+                &raw const v,
+            );
         }
         Ok(())
     }
@@ -287,6 +392,21 @@ impl World {
         }))
     }
 
+    /// World position where the character touches the ground.
+    pub fn character_ground_position(&self, id: &CharacterId) -> Position {
+        // SAFETY: `character` returns a live character.
+        to_position(read(|p| unsafe {
+            CharacterBase_GetGroundPosition_into(self.character_base(id), p);
+        }))
+    }
+
+    /// The body that the character stands on, unless it was removed or the character is in the air.
+    pub fn character_ground_body(&self, id: &CharacterId) -> Option<BodyId> {
+        // SAFETY: `character` returns a live character.
+        let bits = unsafe { CharacterBase_GetGroundBodyID(self.character_base(id)) };
+        self.body_id_from_bits(bits)
+    }
+
     /// World-space velocity of the ground under the character.
     pub fn character_ground_velocity(&self, id: &CharacterId) -> Vector {
         // SAFETY: `character` returns a live character.
@@ -308,7 +428,8 @@ impl World {
         Ok(())
     }
 
-    /// As `update_character`, with Jolt's default floor sticking and stair walking.
+    /// As `update_character`, but also keeps the character on the floor and walks up stairs, as its
+    /// settings allow.
     pub fn extended_update_character(&mut self, id: &CharacterId, dt: f32) -> Result<(), Error> {
         check_step(dt)?;
         self.advance_character(id, Action::Extended(dt));
@@ -329,11 +450,8 @@ impl World {
                 DefaultObjectLayerFilter_as_const_ObjectLayerFilter(entry.objects.as_ptr());
             let body = entry.bodies.as_ptr();
             let shape = entry.shapes.as_ptr();
-            let gravity = || {
-                let [x, y, z] = read(|g| PhysicsSystem_GetGravity_into(system, g));
-                Vec3_Set(entry.scratch.as_ptr(), x, y, z);
-                entry.scratch.as_ptr()
-            };
+            let gravity = read(|g| PhysicsSystem_GetGravity_into(system, g));
+            let gravity = &raw const gravity;
             // MoveShape skips contact gathering below the time threshold, but
             // Update still applies an impulse to the cached supporting body.
             let refresh = match action {
@@ -346,13 +464,13 @@ impl World {
             match action {
                 Action::Refresh => {}
                 Action::Update(dt) => {
-                    CharacterVirtual_Update(c, dt, gravity(), broad, objects, body, shape, alloc);
+                    CharacterVirtual_Update(c, dt, gravity, broad, objects, body, shape, alloc);
                 }
                 Action::Extended(dt) => CharacterVirtual_ExtendedUpdate(
                     c,
                     dt,
-                    gravity(),
-                    entry.extended.as_ptr(),
+                    gravity,
+                    &raw const entry.extended,
                     broad,
                     objects,
                     body,

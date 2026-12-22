@@ -162,6 +162,7 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
             }
         }
     }
+    g.records();
     g.views();
     g.callables();
     g.streams();
@@ -200,6 +201,7 @@ mod listeners;
 mod queries;
 mod streams;
 mod types;
+mod values;
 mod views;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -220,6 +222,7 @@ struct Generator<'tu> {
     callback_aliases: BTreeMap<String, Vec<String>>,
     docs: BTreeMap<String, String>,
     callbacks: BTreeSet<String>,
+    records: BTreeMap<String, Option<values::Value>>,
     constructors: BTreeMap<String, Vec<(String, Entity<'tu>)>>,
     rust: String,
     cpp: String,

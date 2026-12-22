@@ -1,5 +1,6 @@
 use super::*;
 use clang::TypeKind as T;
+use values::{Use, Value, is_id, is_math};
 
 fn operation(name: &str) -> &str {
     match name {
@@ -30,7 +31,72 @@ fn operation(name: &str) -> &str {
     }
 }
 
+/// The name of a type whose precision depends on the build, so that overloads keep their names.
+fn precise(t: &clang::Type) -> Option<&'static str> {
+    let name = t.get_display_name();
+    let name = name
+        .trim_start_matches("const ")
+        .trim_start_matches("JPH::");
+    ["RVec3", "RMat44"].into_iter().find(|alias| {
+        name.strip_prefix(alias)
+            .is_some_and(|rest| matches!(rest, "" | "Arg" | " &"))
+    })
+}
+
+/// The class that a base specifier names.
+fn definition(base: Entity) -> Option<Entity> {
+    base.get_type()?
+        .get_canonical_type()
+        .get_declaration()?
+        .get_definition()
+}
+
+/// Whether a class or one of its bases fits.
+fn inherits(class: Entity, fits: &impl Fn(Entity) -> bool) -> bool {
+    fits(class)
+        || class
+            .get_children()
+            .into_iter()
+            .filter(|c| c.get_kind() == K::BaseSpecifier)
+            .filter_map(definition)
+            .any(|base| inherits(base, fits))
+}
+
+/// Whether releasing an object through a pointer to the base does the same as through the class.
+fn releases(base: Entity, class: Entity) -> bool {
+    let Some(base) = definition(base) else {
+        return false;
+    };
+    let counted = |class| {
+        inherits(class, &|c| {
+            c.get_children()
+                .iter()
+                .any(|m| m.get_kind() == K::Method && m.get_name().as_deref() == Some("Release"))
+                || c.get_name().as_deref() == Some("RefTarget")
+        })
+    };
+    inherits(base, &|c| {
+        c.get_children()
+            .iter()
+            .any(|m| m.get_kind() == K::Destructor && m.is_virtual_method() && public(*m))
+    }) && counted(base) == counted(class)
+}
+
 impl<'tu> Generator<'tu> {
+    /// Finishes a function that returns a plain value, or writes it to an added last argument.
+    fn lower(value: &Value, expr: &str, label: &mut String, args: &mut Vec<Abi>) -> (Abi, String) {
+        if value.is_scalar() {
+            let abi = value.abi.clone();
+            let body = format!("return store<{}>({expr})", abi.cpp);
+            (abi, body)
+        } else {
+            label.push_str("_into");
+            args.push(value.abi.ptr(false));
+            let body = format!("convert({expr}, *a{})", args.len() - 1);
+            (Abi::void(), body)
+        }
+    }
+
     pub(crate) fn emit(&mut self, name: &str, args: &[Abi], result: &Abi, body: &str) {
         assert!(
             self.symbols.insert(name.to_owned()),
@@ -93,6 +159,23 @@ impl<'tu> Generator<'tu> {
             "destroy(a0)",
         );
         writeln!(self.rust,"unsafe impl Delete for {name} {{ unsafe fn delete(ptr: *mut Self) {{ unsafe {{ {name}_delete(ptr) }} }} }}").unwrap();
+    }
+
+    /// Lets an owner of the class become an owner of the base.
+    fn upcast(&mut self, obj: &Abi, base: &Abi) {
+        self.delete(base);
+        writeln!(
+            self.cpp,
+            "static_assert(std::has_virtual_destructor_v<{1}> && Intrusive<{0}>::value == Intrusive<{1}>::value);",
+            obj.cpp, base.cpp
+        )
+        .unwrap();
+        writeln!(
+            self.rust,
+            "unsafe impl Upcast<{1}> for {0} {{ unsafe fn upcast(ptr: *mut Self) -> *mut {1} {{ unsafe {{ {0}_as_{1}(ptr) }} }} }}",
+            obj.rs, base.rs
+        )
+        .unwrap();
     }
 
     pub(crate) fn construct(&mut self, obj: &Abi) {
@@ -203,6 +286,22 @@ impl<'tu> Generator<'tu> {
                     &b.ptr(true),
                     "return a0",
                 );
+                if !base.is_virtual_base() && b.rs != "NonCopyable" {
+                    let label = format!("{name}_from_{}", b.rs);
+                    self.docs.insert(
+                        label.clone(),
+                        format!("Downcasts without a check. The object must be a `{cpp}`."),
+                    );
+                    self.emit(
+                        &label,
+                        &[b.ptr(false)],
+                        &obj.ptr(false),
+                        &format!("return static_cast<{cpp} *>(a0)"),
+                    );
+                }
+                if destructible && releases(*base, class) {
+                    self.upcast(obj, &b);
+                }
             }
             if t.get_display_name().starts_with("JPH::RefTarget<") {
                 self.emit(
@@ -220,7 +319,7 @@ impl<'tu> Generator<'tu> {
                 self.emit(
                     &format!("{name}_GetRefCount"),
                     &[obj.ptr(true)],
-                    &Abi::new("uint32_t", "u32"),
+                    &Abi::id(),
                     "return a0->GetRefCount()",
                 );
             }
@@ -234,12 +333,10 @@ impl<'tu> Generator<'tu> {
         ]
         .contains(&name.as_str())
         {
-            let mut args = vec![
-                Abi::class("JPH::BodyLockInterface").ptr(true),
-                Abi::class("JPH::BodyID").ptr(true),
-            ];
+            let mut args = vec![Abi::class("JPH::BodyLockInterface").ptr(true)];
             let mut get = vec![obj.ptr(true)];
             let (init, query) = if name.contains("Multi") {
+                args.push(Abi::class("JPH::BodyID").ptr(true));
                 args.push(Abi::new("int", "i32"));
                 get.push(Abi::new("int", "i32"));
                 ("*a0, a1, a2", "return a0->GetBody(a1)")
@@ -252,7 +349,8 @@ impl<'tu> Generator<'tu> {
                         &format!("return a0->{check}()"),
                     );
                 }
-                ("*a0, *a1", "return &a0->GetBody()")
+                args.push(Abi::id());
+                ("*a0, load<JPH::BodyID>(a1)", "return &a0->GetBody()")
             };
             self.emit(
                 &format!("{name}_new"),
@@ -287,20 +385,26 @@ impl<'tu> Generator<'tu> {
             t = t.get_element_type().unwrap();
         }
         let abi = self.ty(t)?;
-        let borrow = matches!(t.get_kind(), T::Record | T::LValueReference);
+        let native = cpp_name(t);
+        let plain = if is_math(&native) || is_id(&native) {
+            self.value(t)
+        } else {
+            None
+        };
+        let borrow = plain.is_none() && matches!(t.get_kind(), T::Record | T::LValueReference);
         if !global {
             args.push(owner.ptr(!borrow || t.is_const_qualified()));
         }
         args.extend(indices);
-        let label = format!("{}_{}", owner.rs, name);
+        let mut label = format!("{}_{}", owner.rs, name);
         let access = if borrow {
             "Borrows the native field."
         } else {
             "Reads the native field."
         };
-        self.docs
-            .insert(label.clone(), format!("`{}::{name}`. {access}", owner.cpp));
+        let doc = format!("`{}::{name}`. {access}", owner.cpp);
         if borrow {
+            self.docs.insert(label.clone(), doc);
             let ret = if t.get_kind() == T::Record {
                 abi.ptr(t.is_const_qualified())
             } else {
@@ -317,90 +421,33 @@ impl<'tu> Generator<'tu> {
                 );
             }
         } else {
-            self.emit(&label, &args, &abi, &format!("return {expr}"));
+            let idx = args.len();
+            let (ret, body) = match &plain {
+                Some(value) => Self::lower(value, &expr, &mut label, &mut args),
+                None => (abi.clone(), format!("return {expr}")),
+            };
+            self.docs.insert(label.clone(), doc);
+            self.emit(&label, &args, &ret, &body);
+            args.truncate(idx);
             if !read_only && !t.is_const_qualified() {
                 if !global {
                     args[0] = owner.ptr(false);
                 }
-                let idx = args.len();
-                args.push(abi);
+                let (input, body) = match plain {
+                    Some(v) if v.is_scalar() => (v.abi, format!("convert(a{idx}, {expr})")),
+                    Some(v) => (v.abi.ptr(true), format!("convert(*a{idx}, {expr})")),
+                    None => (abi, format!("{expr} = a{idx}")),
+                };
+                args.push(input);
                 self.emit(
                     &format!("{}_set_{name}", owner.rs),
                     &args,
                     &Abi::void(),
-                    &format!("{expr} = a{idx}"),
+                    &body,
                 );
             }
         }
         Ok(label)
-    }
-
-    // BodyInterface consumes its math arguments synchronously. Construct the SIMD
-    // values inside the bridge so callers can pass ordinary, unaligned arrays.
-    fn body_components(
-        &mut self,
-        label: &str,
-        args: &[Abi],
-        params: &[String],
-        method: &str,
-        result: &str,
-    ) {
-        if !matches!(result, "void" | "bool" | "JPH::Vec3") {
-            return;
-        }
-        let mut lowered = args.to_owned();
-        let mut inputs = params.to_owned();
-        let mut changed = false;
-        for (i, arg) in args.iter().enumerate().skip(1) {
-            if params[i - 1] != format!("*a{i}") {
-                continue;
-            }
-            let (ty, count, abi) = match arg.rs.as_str() {
-                "*const Vec3" => ("JPH::Vec3", 3, Abi::new("const float *", "*const [f32; 3]")),
-                "*const DVec3" => (
-                    "JPH::DVec3",
-                    3,
-                    Abi::new("const double *", "*const [f64; 3]"),
-                ),
-                "*const Quat" => ("JPH::Quat", 4, Abi::new("const float *", "*const [f32; 4]")),
-                _ => continue,
-            };
-            changed = true;
-            lowered[i] = abi;
-            let lanes = (0..count)
-                .map(|j| format!("a{i}[{j}]"))
-                .collect::<Vec<_>>()
-                .join(",");
-            inputs[i - 1] = format!("{ty}({lanes})");
-        }
-        if !changed {
-            return;
-        }
-        let call = format!("a0->{method}({})", inputs.join(", "));
-        let (name, body, output) = if result == "JPH::Vec3" {
-            let n = lowered.len();
-            lowered.push(Abi::new("float *", "*mut [f32; 3]"));
-            (
-                format!("{label}_components_into"),
-                format!(
-                    "const auto v = {call}; a{n}[0] = v.GetX(); a{n}[1] = v.GetY(); a{n}[2] = v.GetZ()"
-                ),
-                Abi::void(),
-            )
-        } else {
-            let output = if result == "bool" {
-                Abi::bool()
-            } else {
-                Abi::void()
-            };
-            (
-                format!("{label}_components"),
-                format!("return {call}"),
-                output,
-            )
-        };
-        self.docs.insert(name.clone(),format!("BodyInterface::{method} using XYZ vectors and XYZW rotations. Array pointers need only scalar alignment."));
-        self.emit(&name, &lowered, &output, &body);
     }
 
     pub(crate) fn function(
@@ -441,95 +488,82 @@ impl<'tu> Generator<'tu> {
         } else {
             format!("{}_{stem}", owner.rs)
         };
+        let returned = e.get_result_type().map(|t| t.get_canonical_type());
+        let borrowed = returned.is_some_and(|t| {
+            matches!(t.get_kind(), T::Pointer | T::LValueReference)
+                && self.plain_result(t).is_none()
+        });
         let mut args = Vec::new();
+        let mut receiver = "a0->".to_owned();
         if method {
-            args.push(owner.ptr(e.is_const_method()));
+            let class = e.get_semantic_parent().unwrap().get_type().unwrap();
+            match self.plain_param(class, "a0", Use::default()) {
+                Some((plain, value))
+                    if e.is_const_method()
+                        && !borrowed
+                        && (is_math(&owner.cpp) || is_id(&owner.cpp)) =>
+                {
+                    args.push(plain);
+                    receiver = format!("{value}.");
+                }
+                _ => args.push(owner.ptr(e.is_const_method())),
+            }
         }
         let mut params = Vec::new();
         for p in e.get_arguments().unwrap() {
-            let (ty, pass) = self.param(p.get_type().unwrap(), &format!("a{}", args.len()))?;
+            let name = format!("a{}", args.len());
+            let t = p.get_type().unwrap();
+            let (ty, pass) = self.param(t, &name)?;
+            let usage = Use {
+                borrowed: borrowed || ctor,
+                // Jolt starts the names of these parameters with `out`, or `io` if it also reads them.
+                written: p.get_name().is_some_and(|n| n.starts_with("out")),
+            };
+            let plain = self.plain_param(t, &name, usage);
             if overloaded {
                 label.push('_');
                 if p.get_type().unwrap().get_canonical_type().get_kind() == T::RValueReference {
                     label.push_str("move_");
                 }
-                let raw = ty
-                    .rs
+                let raw = precise(&t).unwrap_or(&ty.rs);
+                let raw = raw
                     .strip_prefix("*mut ")
-                    .or_else(|| ty.rs.strip_prefix("*const "))
-                    .unwrap_or(&ty.rs);
+                    .or_else(|| raw.strip_prefix("*const "))
+                    .unwrap_or(raw);
                 label.push_str(
                     &raw.replace("*mut ", "ptr_")
                         .replace("*const ", "const_ptr_")
                         .replace("::std::ffi::", ""),
                 );
             }
+            let (ty, pass) = plain.unwrap_or((ty, pass));
             args.push(ty);
             params.push(pass);
         }
         if overloaded && e.is_const_method() {
             label.push_str("_const");
         }
-        if method
-            && owner.rs == "BodyInterface"
-            && let Some(ty) = e.get_result_type()
-        {
-            self.body_components(
-                &label,
-                &args,
-                &params,
-                &orig,
-                &ty.get_canonical_type().get_display_name(),
-            );
-        }
         let params = params.join(", ");
         let target = if method {
-            format!("a0->{orig}")
+            format!("{receiver}{orig}")
         } else {
             format!("{}::{orig}", owner.cpp)
         };
         let call = if conversion {
             format!(
-                "static_cast<{}>(*a0)",
-                e.get_result_type()
-                    .unwrap()
-                    .get_canonical_type()
-                    .get_display_name()
+                "static_cast<{}>({})",
+                returned.unwrap().get_display_name(),
+                receiver
+                    .strip_suffix('.')
+                    .map_or_else(|| "*a0".to_owned(), str::to_owned)
             )
         } else {
             format!("{target}({params})")
         };
-        if !ctor && let Some(ty) = e.get_result_type() {
-            let ret = ty.get_canonical_type().get_display_name();
-            if matches!(
-                ret.as_str(),
-                "JPH::DVec3" | "JPH::Vec3" | "JPH::Quat" | "JPH::Vec4"
-            ) {
-                let mut out = args.clone();
-                let n = out.len();
-                let lane = if ret == "JPH::DVec3" {
-                    Abi::new("double", "f64")
-                } else {
-                    Abi::new("float", "f32")
-                };
-                out.push(lane.ptr(false));
-                let mut body = format!("const auto value = {call}");
-                let axes = if ret.ends_with("Vec3") { "XYZ" } else { "XYZW" };
-                for (idx, axis) in axes.chars().enumerate() {
-                    write!(body, "; a{n}[{idx}] = value.Get{axis}()").unwrap();
-                }
-                let symbol = format!("{label}_into");
-                self.docs.insert(
-                    symbol.clone(),
-                    format!(
-                        "Writes {} consecutive {} values into the last argument in {axes} order.",
-                        axes.len(),
-                        lane.rs
-                    ),
-                );
-                self.emit(&symbol, &out, &Abi::void(), &body);
-            }
-        }
+        let plain = match returned {
+            Some(t) if !ctor => self.plain_result(t),
+            _ => None,
+        };
         let (result, body, ownership) = if ctor {
             self.delete(owner);
             if !e.is_move_constructor() && !e.is_copy_constructor() {
@@ -542,13 +576,26 @@ impl<'tu> Generator<'tu> {
                     .or_default()
                     .push((suffix, e));
             }
-            (
-                owner.owned(),
-                format!("return own(new {}({params}))", owner.cpp),
-                "Owned",
-            )
+            if is_id(&owner.cpp) {
+                let body = format!("return store<uint32_t>({}({params}))", owner.cpp);
+                (Abi::id(), body, "Value")
+            } else {
+                (
+                    owner.owned(),
+                    format!("return own(new {}({params}))", owner.cpp),
+                    "Owned",
+                )
+            }
+        } else if let Some(plain) = plain {
+            let (result, body) = Self::lower(&plain, &call, &mut label, &mut args);
+            let ownership = if plain.is_scalar() {
+                "Value"
+            } else {
+                "Writes the result to the last argument"
+            };
+            (result, body, ownership)
         } else {
-            let t = e.get_result_type().unwrap().get_canonical_type();
+            let t = returned.unwrap();
             let r = self.ty(t)?;
             match t.get_kind() {
                 T::Record => {
