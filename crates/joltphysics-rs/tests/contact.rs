@@ -2,7 +2,7 @@
 
 use jolt::{
     Contact, ContactCandidate, ContactListener, ContactSettings, ContactValidation, Error, Motion,
-    RemovedContact, World, WorldSettings, sys,
+    RemovedContact, Workers, World, WorldSettings, sys,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -61,7 +61,7 @@ fn sensor_contact_tracks_a_manifold_across_steps() -> Result<(), Error> {
     }
 
     let mut world = World::with_settings(WorldSettings {
-        worker_threads: 1,
+        workers: Workers::Threads(1),
         ..Default::default()
     })?;
     let floor = world.add_box([0., -0.5, 0.], [2., 0.5, 2.], Motion::Static)?;

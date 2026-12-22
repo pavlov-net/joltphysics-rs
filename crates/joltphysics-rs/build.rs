@@ -1,4 +1,4 @@
-//! Passes the native build configuration on to the safe API.
+//! Passes the native build configuration on to the safe API, and the shader directory to its users.
 
 use std::env;
 
@@ -10,4 +10,6 @@ fn main() {
             println!("cargo::rustc-cfg=jolt_{option}");
         }
     }
+    let shaders = env::var("DEP_JOLT_SHADERS").expect("missing Jolt shader directory");
+    println!("cargo::metadata=shaders={shaders}");
 }

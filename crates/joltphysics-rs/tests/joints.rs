@@ -1,6 +1,29 @@
 //! Joints between bodies.
 
-use jolt::{Activation, CompoundPart, Error, Joint, Motion, Real, Shape, World};
+#![cfg_attr(
+    not(feature = "glam"),
+    expect(clippy::useless_conversion, reason = "only glam has its own types")
+)]
+
+mod common;
+
+use common::run;
+use jolt::{
+    Activation, BodySettings, CompoundPart, Error, Joint, JointFrame, Motion, Real, Shape, World,
+};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
+
+const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
+const QUARTER_TURN_Z: [f32; 4] = [0., 0., FRAC_1_SQRT_2, FRAC_1_SQRT_2];
+
+fn assert_near<T: Copy + Into<f64>, const N: usize>(actual: [T; N], expected: [T; N]) {
+    let values = || actual.map(T::into).into_iter().zip(expected.map(T::into));
+    assert!(
+        values().all(|(a, b)| (a - b).abs() < 1e-3),
+        "{:?}",
+        values().collect::<Vec<_>>()
+    );
+}
 
 #[test]
 fn anchors_survive_shape_replacement_and_follow_body_lifetimes() -> Result<(), Error> {
@@ -87,5 +110,85 @@ fn distance_anchors_keep_their_world_precision() -> Result<(), Error> {
     world.step(1. / 60.)?;
     let position = world.position(&a);
     assert_eq!([position[0], position[1], position[2]], first);
+    Ok(())
+}
+
+#[test]
+fn a_joint_pulls_the_frames_of_its_bodies_together() -> Result<(), Error> {
+    // The frames are relative to the origin of each body, even when its mass is elsewhere.
+    let shape = Shape::cuboid([0.5; 3])?.offset_center_of_mass([0.25, 0.5, 0.])?;
+    for joint in [
+        Joint::Fixed,
+        Joint::six_dof(
+            [0.; 3],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [jolt::JointLimits::FIXED; 6],
+        ),
+    ] {
+        let mut world = World::new();
+        world.set_gravity([0.; 3])?;
+        let base = world.add_body(&shape, BodySettings::new([0., 2., 0.], Motion::Static))?;
+        let mut settings = BodySettings::new([1.5, 2.5, 0.25], Motion::Dynamic);
+        // Jolt moves the bodies without giving them a speed, so they would fall asleep on the way.
+        settings.allow_sleeping = false;
+        let arm = world.add_body(&shape, settings)?;
+        world.add_joint_with_frames(
+            &base,
+            Some(&arm),
+            [
+                JointFrame::new([1., 0., 0.], QUARTER_TURN_Z),
+                JointFrame::new([-1., 0., 0.], IDENTITY),
+            ],
+            joint,
+        )?;
+        run(&mut world, 240)?;
+        let (position, rotation) = world.pose(&arm);
+        assert_near(position.into(), [1., 3., 0.]);
+        assert_near(rotation.into(), QUARTER_TURN_Z);
+    }
+    Ok(())
+}
+
+#[test]
+fn joint_limits_measure_from_the_first_frame_to_the_second() -> Result<(), Error> {
+    let mut world = World::new();
+    world.set_gravity([0.; 3])?;
+    let shape = Shape::cuboid([0.5; 3])?;
+    let mut settings = BodySettings::new([0.; 3], Motion::Dynamic);
+    settings.allow_sleeping = false;
+
+    // Without a second body, its frame is in the world. The slider moves along Y.
+    let slider = world.add_body(&shape, settings)?;
+    let frames = [
+        JointFrame::new([0.; 3], QUARTER_TURN_Z),
+        JointFrame::new([0., 3., 0.], QUARTER_TURN_Z),
+    ];
+    let joint = Joint::slider([1., 0., 0.], -1., 1.);
+    let joint = world.add_joint_with_frames(&slider, None, frames, joint)?;
+    assert_near([world.joint_position(&joint).unwrap()], [3.]);
+
+    settings.position = [5., 0., 0.].into();
+    let wheel = world.add_body(&shape, settings)?;
+    let frames = [
+        JointFrame::new([0.; 3], IDENTITY),
+        JointFrame::new([5., 0., 0.], QUARTER_TURN_Z),
+    ];
+    let hinge = Joint::hinge([0.; 3], [0., 0., 1.], -FRAC_PI_4, FRAC_PI_4);
+    let hinge = world.add_joint_with_frames(&wheel, None, frames, hinge)?;
+    assert_near([world.joint_position(&hinge).unwrap()], [FRAC_PI_2]);
+
+    run(&mut world, 240)?;
+    assert_near([world.joint_position(&joint).unwrap()], [1.]);
+    assert_near(world.position(&slider).into(), [0., 2., 0.]);
+    assert_near([world.joint_position(&hinge).unwrap()], [FRAC_PI_4]);
+    let (sin, cos) = (FRAC_PI_4 / 2.).sin_cos();
+    assert_near(world.rotation(&wheel).into(), [0., 0., sin, cos]);
+
+    let skewed = JointFrame::new([0.; 3], [0., 0., 0., 2.]);
+    assert!(matches!(
+        world.add_joint_with_frames(&slider, None, [skewed; 2], Joint::Fixed),
+        Err(Error::InvalidRotation)
+    ));
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::{
     Shape, World,
     group::RAGDOLL_GROUPS,
     handles::Handle,
+    joint::JointSpace,
     math::{invertible, read, to_local, to_position},
     sys::{Ragdoll as NativeRagdoll, *},
     world::{body_data, checked_position, checked_rotation, checked_vector},
@@ -113,7 +114,7 @@ impl Ragdoll {
                     if matches!(joint, Joint::Gear { .. } | Joint::RackAndPinion { .. }) {
                         return Err(Error::InvalidJoint);
                     }
-                    let joint = joint.settings()?;
+                    let joint = joint.settings(JointSpace::World)?;
                     Ref_TwoBodyConstraintSettings_set(
                         RagdollSettings_Part_mToParent(slot),
                         joint.as_ptr(),

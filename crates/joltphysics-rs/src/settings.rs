@@ -23,6 +23,26 @@ impl Field<f32> for f32 {
     }
 }
 
+impl Field<[f32; 4]> for [f32; 4] {
+    fn from_native(value: [f32; 4]) -> Self {
+        value
+    }
+
+    fn to_native(&self) -> Option<[f32; 4]> {
+        self.iter().all(|x| x.is_finite()).then_some(*self)
+    }
+}
+
+impl Field<bool> for bool {
+    fn from_native(value: bool) -> Self {
+        value
+    }
+
+    fn to_native(&self) -> Option<bool> {
+        Some(*self)
+    }
+}
+
 impl Field<u32> for u32 {
     fn from_native(value: u32) -> Self {
         value
@@ -72,16 +92,19 @@ impl Field<SpringSettingsData> for Spring {
             mFrequency: value,
             mDamping: damping,
         } = value;
-        if mMode == ESpringMode::StiffnessAndDamping {
-            Self::Stiffness {
+        match mMode {
+            ESpringMode::StiffnessAndDamping => Self::Stiffness {
                 stiffness: value,
                 damping,
-            }
-        } else {
-            Self::Frequency {
+            },
+            ESpringMode::MassNormalizedStiffnessAndDamping => Self::Acceleration {
+                stiffness: value,
+                damping,
+            },
+            _ => Self::Frequency {
                 hertz: value,
                 damping,
-            }
+            },
         }
     }
 

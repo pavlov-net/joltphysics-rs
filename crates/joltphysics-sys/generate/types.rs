@@ -19,6 +19,9 @@ pub(crate) fn cpp_name(t: Type) -> String {
     name.trim_start_matches("const ").to_owned()
 }
 
+/// Protected classes that appear in the virtual methods of a class that Rust can subclass.
+pub(crate) const PROTECTED: &[&str] = &["JPH::JobSystem::Job"];
+
 #[derive(Clone)]
 pub(crate) struct Abi {
     pub cpp: String,
@@ -39,7 +42,12 @@ impl Abi {
         }
     }
     pub(crate) fn class(cpp: &str) -> Self {
-        Self::new(cpp, ident(cpp))
+        let name = ident(cpp);
+        if PROTECTED.contains(&cpp) {
+            Self::new(format!("jph_{name}"), name)
+        } else {
+            Self::new(cpp, name)
+        }
     }
     pub(crate) fn ptr(&self, constant: bool) -> Self {
         let (c, r) = if constant {
@@ -113,6 +121,7 @@ impl<'tu> Generator<'tu> {
                 }
                 if let Some(d) = t.get_declaration()
                     && !public(d)
+                    && !PROTECTED.contains(&cpp)
                 {
                     return Err(format!("nonpublic type {cpp}"));
                 }

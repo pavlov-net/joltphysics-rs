@@ -96,34 +96,17 @@ impl Generator<'_> {
     pub(crate) fn views(&mut self) {
         self.simd_lanes();
         // The safe layer passes the address of a stored u32 as a BodyID.
-        self.cpp.push_str("static_assert(std::is_standard_layout_v<JPH::BodyID> && sizeof(JPH::BodyID) == sizeof(uint32_t) && alignof(JPH::BodyID) == alignof(uint32_t));\n");
-        self.cpp.push_str("static_assert(sizeof(JPH::Float3) == 3 * sizeof(float) && offsetof(JPH::Float3, x) == 0 && offsetof(JPH::Float3, y) == 4 && offsetof(JPH::Float3, z) == 8);\n");
-        // The safe layer lends the matrices of a pose as arrays. Their only member is the columns.
-        self.cpp.push_str("static_assert(std::is_standard_layout_v<JPH::Mat44> && sizeof(JPH::Mat44) == 16 * sizeof(float));\n");
-        self.emit(
-            "HairSettings_InitComputeCPU",
-            &[
-                Abi::class("JPH::HairSettings").ptr(false),
-                Abi::class("JPH::ComputeSystemCPU").ptr(false),
-            ],
-            &Abi::void(),
-            "init_hair_cpu(*a0,a1)",
-        );
-        self.cpp.push_str("static_assert(offsetof(JPH::Vec3, mF32) == 0 && std::is_same_v<decltype(JPH::Vec3::mF32), float[4]>);\nstatic_assert(offsetof(JPH::DVec3, mF64) == 0 && std::is_same_v<decltype(JPH::DVec3::mF64), double[4]>);\n");
+        self.cpp.push_str("static_assert(same_bytes<JPH::BodyID, uint32_t> && alignof(JPH::BodyID) == alignof(uint32_t));\n");
+        // The safe layer lends the matrices of a pose as arrays.
+        self.cpp
+            .push_str("static_assert(same_bytes<JPH::Mat44, Lanes<float, 16>>);\n");
+        self.cpp.push_str("static_assert(offsetof(JPH::Vec3, mF32) == 0 && std::is_same_v<decltype(JPH::Vec3::mF32), float[4]>);\n");
         self.view(
             "SoftBodyVertex",
             &[
                 ("mPosition", "position", "JPH::Vec3"),
                 ("mVelocity", "velocity", "JPH::Vec3"),
                 ("mInvMass", "inverse_mass", "float"),
-            ],
-        );
-        self.view(
-            "Float3",
-            &[
-                ("x", "x", "float"),
-                ("y", "y", "float"),
-                ("z", "z", "float"),
             ],
         );
         for (name, is_const, qualifier) in [

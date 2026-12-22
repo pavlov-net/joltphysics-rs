@@ -1,4 +1,4 @@
-use super::{Abi, Generator, callbacks::CallbackArgs, cpp_name, scalar};
+use super::{Abi, Generator, cpp_name, scalar, values::primitive};
 use clang::Type;
 use std::fmt::Write;
 
@@ -175,21 +175,15 @@ impl<'tu> Generator<'tu> {
     fn callable(&mut self, obj: &Abi, signature: Type<'tu>) -> Result<(), String> {
         let name = &obj.rs;
         let ret = signature.get_result_type().unwrap().get_canonical_type();
-        let vector_result = ret.get_display_name() == "JPH::Vec3";
-        let result = if vector_result {
-            Abi::void()
-        } else {
-            scalar(ret)?
+        let mut args = self.callback_parameters(signature, "a1", Some(obj), &[])?;
+        let call = format!("(*a0)({})", args.values);
+        let mut parameters = args.parameters.clone();
+        let (output, invoke) = match primitive(&cpp_name(ret)) {
+            // The aliases expect the same name for every signature, so this one ignores the suffix.
+            Some(value) => Self::lower(&value, &call, &mut String::new(), &mut parameters),
+            None => (scalar(ret)?, format!("return {call}")),
         };
-        let CallbackArgs {
-            data,
-            cpp: mut cpp_args,
-            rust: mut rust_args,
-            native: lambda_params,
-            forward: callback_args,
-            parameters: mut call_params,
-            values: call_args,
-        } = self.callback_parameters(signature, "a1", Some(obj), &[])?;
+        let (result, callback_body) = self.callback_result(ret, "a2", &mut args)?;
 
         self.construct(obj);
         self.delete(obj);
@@ -210,59 +204,31 @@ impl<'tu> Generator<'tu> {
             "The callable must have a target. Pass valid arguments as required by that target."
                 .into(),
         );
-        let call = format!("(*a0)({call_args})");
-        let (invoke, callback_body) = if vector_result {
-            let n = call_params.len();
-            call_params.push(Abi::new("float *", "*mut f32"));
-            cpp_args.push_str(", float *");
-            rust_args.push_str(", output: *mut f32");
-            self.docs.insert(format!("{name}_call"),"Writes the returned vector to three floats in the last argument. The callable must have a target.".into());
-            (
-                format!(
-                    "const auto v={call}; a{n}[0]=v.GetX(); a{n}[1]=v.GetY(); a{n}[2]=v.GetZ()"
-                ),
-                format!(
-                    "float output[3]; a2({callback_args}, output); return JPH::Vec3(output[0],output[1],output[2])"
-                ),
-            )
-        } else {
-            (
-                format!("return {call}"),
-                format!("return a2({callback_args})"),
-            )
-        };
-        self.emit(&format!("{name}_call"), &call_params, &result, &invoke);
+        self.emit(&format!("{name}_call"), &parameters, &output, &invoke);
 
         let callback = Abi::new(format!("jph_{name}_callback *"), format!("{name}_Callback"));
         writeln!(
             self.cpp,
-            "extern \"C\" {{ typedef {} jph_{name}_callback({cpp_args}); }}",
-            result.cpp
+            "extern \"C\" {{ typedef {} jph_{name}_callback({}); }}",
+            result.cpp, args.cpp
         )
         .unwrap();
         writeln!(
             self.rust,
-            "pub type {} = unsafe extern \"C\" fn({rust_args}) -> {};",
-            callback.rs, result.rs
+            "pub type {} = unsafe extern \"C\" fn({}) -> {};",
+            callback.rs, args.rust, result.rs
         )
         .unwrap();
         let safety = "# Safety\nThe callback receives the user data pointer first. Jolt may copy the callable. Keep both the data and callback valid until the last copy is gone and all calls have finished. Respect Jolt's threading rules and never unwind or retain borrowed arguments.";
-        let safety = if vector_result {
-            format!(
-                "{safety} Write all three result components to the final pointer before returning."
-            )
-        } else {
-            safety.to_string()
-        };
         self.docs.insert(
             format!("{name}_set_callback"),
             format!("Replaces the target in place.\n\n{safety}"),
         );
         self.emit(
             &format!("{name}_set_callback"),
-            &[obj.ptr(false), data.clone(), callback.clone()],
+            &[obj.ptr(false), args.data.clone(), callback.clone()],
             &Abi::void(),
-            &format!("*a0 = [a1, a2]({lambda_params}) {{ {callback_body}; }}"),
+            &format!("*a0 = [a1, a2]({}) {{ {callback_body}; }}", args.native),
         );
         self.docs.insert(
             format!("{name}_from_callback"),
@@ -270,7 +236,7 @@ impl<'tu> Generator<'tu> {
         );
         self.emit(
             &format!("{name}_from_callback"),
-            &[data, callback],
+            &[args.data, callback],
             &obj.owned(),
             &format!("auto *f = jph_{name}_new(); jph_{name}_set_callback(f, a0, a1); return f"),
         );

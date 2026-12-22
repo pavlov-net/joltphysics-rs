@@ -50,46 +50,16 @@ template<class T, size_t N> using Lanes = T[N];
 // Copies between a Jolt value and its plain form. The generator adds an overload for each struct.
 template<class T, std::enable_if_t<!std::is_array_v<T>, int> = 0>
 void convert(const T &from, T &to) { to = from; }
-inline void convert(const JPH::BodyID &from, uint32_t &to) { to = from.GetIndexAndSequenceNumber(); }
-inline void convert(const uint32_t &from, JPH::BodyID &to) { to = JPH::BodyID(from); }
-inline void convert(const JPH::SubShapeID &from, uint32_t &to) { to = from.GetValue(); }
-inline void convert(const uint32_t &from, JPH::SubShapeID &to) { to.SetValue(from); }
-inline void convert(const JPH::Float2 &from, Lanes<float, 2> &to) { to[0] = from.x; to[1] = from.y; }
-inline void convert(const Lanes<float, 2> &from, JPH::Float2 &to) { to = JPH::Float2(from[0], from[1]); }
-inline void convert(const JPH::Float3 &from, Lanes<float, 3> &to) { to[0] = from.x; to[1] = from.y; to[2] = from.z; }
-inline void convert(const Lanes<float, 3> &from, JPH::Float3 &to) { to = JPH::Float3(from[0], from[1], from[2]); }
-inline void convert(const JPH::Float4 &from, Lanes<float, 4> &to) { to[0] = from.x; to[1] = from.y; to[2] = from.z; to[3] = from.w; }
-inline void convert(const Lanes<float, 4> &from, JPH::Float4 &to) { to = JPH::Float4(from[0], from[1], from[2], from[3]); }
-inline void convert(const JPH::Double3 &from, Lanes<double, 3> &to) { to[0] = from.x; to[1] = from.y; to[2] = from.z; }
-inline void convert(const Lanes<double, 3> &from, JPH::Double3 &to) { to = JPH::Double3(from[0], from[1], from[2]); }
+// The bytes of IDs and most math types are those of their plain form. Matrices are in column-major order.
+template<class T, class P> inline constexpr bool same_bytes = std::is_class_v<T> && std::is_trivially_copyable_v<T>
+    && std::is_arithmetic_v<std::remove_all_extents_t<P>> && sizeof(T) == sizeof(P);
+template<class T, class P> std::enable_if_t<same_bytes<T, P>> convert(const T &from, P &to) { std::memcpy(&to, &from, sizeof(to)); }
+template<class P, class T> std::enable_if_t<same_bytes<T, P>> convert(const P &from, T &to) { std::memcpy(static_cast<void *>(&to), &from, sizeof(to)); }
+// The others have padding.
 inline void convert(const JPH::Vec3 &from, Lanes<float, 3> &to) { to[0] = from.GetX(); to[1] = from.GetY(); to[2] = from.GetZ(); }
 inline void convert(const Lanes<float, 3> &from, JPH::Vec3 &to) { to = JPH::Vec3(from[0], from[1], from[2]); }
-inline void convert(const JPH::Vec4 &from, Lanes<float, 4> &to) { to[0] = from.GetX(); to[1] = from.GetY(); to[2] = from.GetZ(); to[3] = from.GetW(); }
-inline void convert(const Lanes<float, 4> &from, JPH::Vec4 &to) { to = JPH::Vec4(from[0], from[1], from[2], from[3]); }
-inline void convert(const JPH::Quat &from, Lanes<float, 4> &to) { convert(from.GetXYZW(), to); }
-inline void convert(const Lanes<float, 4> &from, JPH::Quat &to) { to = JPH::Quat(from[0], from[1], from[2], from[3]); }
 inline void convert(const JPH::DVec3 &from, Lanes<double, 3> &to) { to[0] = from.GetX(); to[1] = from.GetY(); to[2] = from.GetZ(); }
 inline void convert(const Lanes<double, 3> &from, JPH::DVec3 &to) { to = JPH::DVec3(from[0], from[1], from[2]); }
-template<JPH::uint N, size_t M> void convert(const JPH::Vector<N> &from, float (&to)[M]) {
-    static_assert(N == M);
-    for (JPH::uint i = 0; i < N; ++i)
-        to[i] = from[i];
-}
-template<JPH::uint N, size_t M> void convert(const float (&from)[M], JPH::Vector<N> &to) {
-    static_assert(N == M);
-    for (JPH::uint i = 0; i < N; ++i)
-        to[i] = from[i];
-}
-// Matrices are in column-major order.
-inline void convert(const JPH::Mat44 &from, Lanes<float, 16> &to) {
-    for (JPH::uint c = 0; c < 4; ++c)
-        for (JPH::uint r = 0; r < 4; ++r)
-            to[4 * c + r] = from(r, c);
-}
-inline void convert(const Lanes<float, 16> &from, JPH::Mat44 &to) {
-    for (JPH::uint c = 0; c < 4; ++c)
-        to.SetColumn4(c, JPH::Vec4(from[4 * c], from[4 * c + 1], from[4 * c + 2], from[4 * c + 3]));
-}
 inline void convert(const JPH::DMat44 &from, Lanes<double, 16> &to) {
     for (JPH::uint c = 0; c < 3; ++c)
         for (JPH::uint r = 0; r < 4; ++r)
@@ -132,31 +102,17 @@ template<class T, class P> WriteBack<T, P> in_out(P &plain) { return {load<T>(pl
 // The function only writes this argument, so the plain value can be uninitialized.
 template<class T, class P> WriteBack<T, P> out(P &plain) { return {T{}, plain}; }
 
-#include <Jolt/Compute/CPU/ComputeBufferCPU.h>
-
-// HairTeleport reads the entire transposed buffer. InitCompute writes only the
-// actual vertices. Mark unused CPU lanes fixed so they do not affect the grid.
-static void init_hair_cpu(JPH::HairSettings &settings, JPH::ComputeSystemCPU *cpu) {
-    settings.InitCompute(cpu);
-    auto data = [](const JPH::Ref<JPH::ComputeBuffer> &buffer) {
-        return static_cast<JPH::ComputeBufferCPU *>(buffer.GetPtr())->GetData();
-    };
-    auto *fixed = static_cast<uint32_t *>(data(settings.mVerticesFixedCB));
-    auto *positions = static_cast<JPH::Float3 *>(data(settings.mVerticesPositionCB));
-    auto *bishop = static_cast<uint32_t *>(data(settings.mVerticesBishopCB));
-    auto *omega = static_cast<uint32_t *>(data(settings.mVerticesOmega0CB));
-    auto *length = static_cast<float *>(data(settings.mVerticesLengthCB));
-    const size_t count = settings.mSimStrands.size();
-    for (size_t s = 0; s < count; ++s) {
-        const auto vertices = settings.mSimStrands[s].VertexCount();
-        const size_t last = (vertices - 1) * count + s;
-        for (size_t v = vertices; v < settings.mMaxVerticesPerStrand; ++v) {
-            const size_t i = v * count + s;
-            fixed[i / 32] |= uint32_t(1) << (i % 32);
-            positions[i] = positions[last];
-            bishop[i] = bishop[last];
-            omega[i] = omega[last];
-            length[i] = length[last];
-        }
-    }
-}
+// Lends a native argument to a callback in its plain form.
+template<class P> struct Lent {
+    P plain;
+    template<class T> explicit Lent(const T &value) { convert(value, plain); }
+    operator const P *() const { return &plain; }
+};
+// The callback can change this argument.
+template<class T, class P> struct LentBack {
+    T &value;
+    P plain;
+    explicit LentBack(T &v) : value(v) { convert(value, plain); }
+    ~LentBack() { convert(plain, value); }
+    operator P *() { return &plain; }
+};
