@@ -333,7 +333,8 @@ impl DebugFrame {
         }
     }
 
-    /// The bodies in the world, with their part of the lines and triangles.
+    /// The bodies in the world, with their part of the lines and triangles. They follow each other,
+    /// and what shows joints comes before the first.
     pub fn bodies(&self) -> &[DebugBody] {
         &self.bodies
     }

@@ -263,17 +263,19 @@ impl Shape {
         unsafe { Shape_MustBeStatic(self.as_raw()) }
     }
 
-    /// Gives a convex shape or a plane a material, which contacts report. The number is your own,
-    /// such as an index into a table of friction values. Fails if other handles or shapes share
-    /// this one.
+    /// Gives a convex shape or a plane a material, which contacts report. So does one that another
+    /// shape scales or moves, as [`Self::rotated_translated`] does. The number is your own, such as
+    /// an index into a table of friction values. Fails if other handles or shapes share this one.
     pub fn with_material(mut self, material: u32) -> Result<Self, ShapeError> {
-        let shape = self.0.native.as_ptr();
-        // SAFETY: Nothing else refers to the shape, so it isn't published yet. It retains the
-        // material, and its type allows the downcasts.
+        // SAFETY: Nothing else refers to the shapes, so they aren't published yet. They retain the
+        // material and each other, and their types allow the downcasts.
         unsafe {
-            if Arc::get_mut(&mut self.0).is_none() || Shape_GetRefCount(shape) != 1 {
+            let shared = |shape: *const _| Shape_GetRefCount(shape) != 1;
+            if Arc::get_mut(&mut self.0).is_none() || unwrap(self.as_raw()).any(shared) {
                 return Err(InvalidInput("a shared shape can't change its material"));
             }
+            let shape = unwrap(self.as_raw()).last().expect("starts with itself");
+            let shape = shape.cast_mut();
             let material = new_material(material);
             match Shape_GetType(shape) {
                 EShapeType::Convex => {

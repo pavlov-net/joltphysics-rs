@@ -63,11 +63,11 @@ fn anchors_survive_shape_replacement_and_follow_body_lifetimes() -> Result<(), E
     assert!(!world.remove_joint(&fixed));
     assert!(world.remove_joint(&pin));
     assert_eq!(world.joint_bodies(&link), Some((&body, Some(&other))));
-    assert_eq!(world.body_joints(&body), [link.clone()]);
+    assert_eq!(world.body_joints(&body), std::slice::from_ref(&link));
     let pin = world.add_joint(&other, None, Joint::point([6., 0., 0.]))?;
     assert!(world.remove(&body));
     assert!(!world.contains_joint(&link));
-    assert_eq!(world.body_joints(&other), [pin.clone()]);
+    assert_eq!(world.body_joints(&other), std::slice::from_ref(&pin));
     assert_eq!(world.joint_count(), 1);
     assert!(world.set_joint_enabled(&pin, false));
     world.set_gravity([0., -10., 0.])?;
@@ -231,7 +231,7 @@ fn a_joint_between_frames_takes_any_range() -> Result<(), Error> {
             } else {
                 (at, IDENTITY)
             };
-            assert_near(world.position(&body).into(), [0., height.into(), 0.]);
+            assert_near(world.position(&body).into(), [0., height as Real, 0.]);
             assert_near(world.rotation(&body).into(), turn);
             Ok(())
         };
