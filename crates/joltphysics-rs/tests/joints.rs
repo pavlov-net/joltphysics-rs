@@ -10,19 +10,12 @@ mod common;
 use common::run;
 use jolt::{
     Activation, BodyId, BodySettings, CompoundPart, Error, Joint, JointAxis, JointFrame,
-    JointLimits, JointTarget, Motion, Motor, MotorMode, Real, Rotation, Shape, World,
+    JointLimits, JointTarget, Motion, Motor, MotorMode, Real, Shape, World,
 };
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
 
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 const QUARTER_TURN_Z: [f32; 4] = [0., 0., FRAC_1_SQRT_2, FRAC_1_SQRT_2];
-
-fn rotation(value: [f32; 4]) -> Rotation {
-    #[cfg(feature = "glam")]
-    return Rotation::from_array(value);
-    #[cfg(not(feature = "glam"))]
-    value
-}
 
 fn assert_near<T: Copy + Into<f64>, const N: usize>(actual: [T; N], expected: [T; N]) {
     let values = || actual.map(T::into).into_iter().zip(expected.map(T::into));
@@ -243,21 +236,75 @@ fn a_joint_between_frames_takes_any_range() -> Result<(), Error> {
         settles(&mut world, 1.6)?;
     }
 
-    let (mut world, [base, body]) = floating()?;
+    Ok(())
+}
+
+#[test]
+fn a_joint_holds_an_axis_at_any_value() -> Result<(), Error> {
+    let held = |value| JointLimits::new(value, value);
+    let frames = [JointFrame::new([0.; 3], IDENTITY); 2];
+    let mut world = World::new();
+    world.set_gravity([0.; 3])?;
+    let base = world.add_sphere([0.; 3], 0.5, Motion::Static)?;
+    let mut settings = BodySettings::new([0.; 3], Motion::Dynamic);
+    settings.allow_sleeping = false;
+    let body = world.add_body(&Shape::empty([0.; 3])?, settings)?;
     let mut limits = [JointLimits::FIXED; 6];
-    limits[1] = JointLimits::new(2., 2.);
-    limits[3] = JointLimits::new(FRAC_PI_2, FRAC_PI_2);
-    limits[5] = JointLimits::new(-10., 10.);
+    limits[1] = held(2.);
+    limits[3] = JointLimits::FREE;
+    limits[5] = held(0.5);
     let joint = Joint::six_dof([0.; 3], [1., 0., 0.], [0., 1., 0.], limits);
     let joint = world.add_joint_with_frames(&base, Some(&body), frames, joint)?;
-    let axis = JointAxis::RotationZ;
-    world.set_joint_motor(&joint, axis, MotorMode::Position, Motor::default())?;
-    // A quarter turn around X, then one around Z.
-    let target = [0.5; 4];
-    world.set_joint_target(&joint, JointTarget::Rotation(rotation(target)))?;
+    run(&mut world, 120)?;
+    let (sin, cos) = 0.5f32.sin_cos();
+    world.set_angular_velocity(&body, [3. * cos, 3. * sin, 0.])?;
+    for _ in 0..60 {
+        run(&mut world, 1)?;
+        // The body only turns around its own axis, which stays where it is held.
+        let [x, y, z]: [f32; 3] = world.angular_velocity(&body).into();
+        assert_near([y * cos - x * sin, z], [0.; 2]);
+        assert!(x > 1.);
+        assert_near(world.position(&body).into(), [0., 2., 0.]);
+    }
+
+    world.set_joint_limits(&joint, JointAxis::RotationX, held(FRAC_PI_2))?;
+    world.set_joint_limits(&joint, JointAxis::RotationZ, held(FRAC_PI_2))?;
+    world.set_joint_limits(&joint, JointAxis::TranslationY, held(1.))?;
     run(&mut world, 240)?;
-    assert_near(world.joint_rotation(&joint).unwrap().into(), target);
-    assert_near(world.rotation(&body).into(), target);
-    assert_near(world.position(&body).into(), [0., 2., 0.]);
+    // A quarter turn around X, then one around Z.
+    assert_near(world.joint_rotation(&joint).unwrap().into(), [0.5; 4]);
+    assert_near(world.position(&body).into(), [0., 1., 0.]);
+    Ok(())
+}
+
+#[test]
+fn a_body_swings_around_the_point_that_its_joint_holds() -> Result<(), Error> {
+    let mut world = World::new();
+    let hang = |world: &mut World, x: Real, [frame, limit]: [f32; 2]| -> Result<_, Error> {
+        let hook = world.add_sphere([x, 0., 0.], 0.1, Motion::Static)?;
+        let body = world.add_sphere([x + 1., 0., 0.], 0.1, Motion::Dynamic)?;
+        let frame = JointFrame::new([frame as Real, 0., 0.], IDENTITY);
+        let mut limits = [JointLimits::FIXED; 6];
+        limits[0] = JointLimits::new(limit, limit);
+        limits[5] = JointLimits::FREE;
+        let joint = Joint::six_dof([0.; 3], [1., 0., 0.], [0., 1., 0.], limits);
+        let frames = [frame, JointFrame::new([0.; 3], IDENTITY)];
+        let joint = world.add_joint_with_frames(&body, Some(&hook), frames, joint)?;
+        Ok((body, joint))
+    };
+    let (body, joint) = hang(&mut world, 0., [0., -1.])?;
+    let (same, _) = hang(&mut world, 10., [-1., 0.])?;
+    let compare = |world: &World| {
+        let [a, b] = [&body, &same].map(|body| world.position(body));
+        assert_near([a[0], a[1]], [b[0] - 10., b[1]]);
+        a[1]
+    };
+    run(&mut world, 30)?;
+    assert!(compare(&world) < -0.5);
+
+    // Released, it still measures from its own frame.
+    world.set_joint_limits(&joint, JointAxis::TranslationX, JointLimits::new(-1., -0.5))?;
+    run(&mut world, 1)?;
+    compare(&world);
     Ok(())
 }

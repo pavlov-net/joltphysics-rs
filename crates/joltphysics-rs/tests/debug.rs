@@ -71,8 +71,11 @@ fn parallel_worlds_keep_independent_geometry_and_reusable_frames() {
 #[test]
 fn a_frame_tells_the_geometry_of_its_bodies_apart() -> Result<(), Error> {
     let mut world = World::new();
-    let bodies = [0., 10., 20.].map(|x| world.add_box([x, 0., 0.], [1.; 3], Motion::Dynamic));
-    let [a, b, _] = bodies.each_ref().map(|body| body.as_ref().unwrap());
+    let bodies = [0., 10., 20.].map(|x| {
+        let body = world.add_box([x, 0., 0.], [1.; 3], Motion::Dynamic);
+        body.unwrap()
+    });
+    let [a, b, _] = &bodies;
     world.add_joint(
         a,
         Some(b),
@@ -80,25 +83,32 @@ fn a_frame_tells_the_geometry_of_its_bodies_apart() -> Result<(), Error> {
     )?;
     let frame = world.debug_draw(&DebugDrawSettings {
         bounding_boxes: true,
+        mass_and_inertia: true,
         joints: true,
         ..Default::default()
     });
     assert_eq!(frame.bodies().len(), 3);
-    let [mut triangles, mut lines] = [0; 2];
+    let labels: Vec<_> = frame.text().collect();
+    let [mut triangles, mut lines, mut text] = [0; 3];
     for (part, body) in frame.bodies().iter().zip(&bodies) {
-        let body = body.as_ref().unwrap();
         assert_eq!(part.body, body.bits());
         let faces = frame.triangles()[part.triangles.clone()].iter();
         let edges = frame.lines()[part.lines.clone()].iter();
         assert!(faces.len() > 0 && edges.len() > 0);
         let points = faces.flat_map(|t| t.vertices);
         let points = points.chain(edges.flat_map(|l| [l.from, l.to]));
+        let [label] = &labels[part.text.clone()] else {
+            panic!("expected the mass of one body");
+        };
         let center = world.position(body)[0];
-        assert!(points.into_iter().all(|p| (p[0] - center).abs() < 2.));
+        let mut along = points.map(|p| p[0]).chain([label.position[0]]);
+        assert!(along.all(|x| (x - center).abs() < 2.));
         triangles += part.triangles.len();
         lines += part.lines.len();
+        text += part.text.len();
     }
     assert_eq!(triangles, frame.triangles().len());
+    assert_eq!(text, labels.len() - 1);
     // The rest is the joint.
     assert!(lines < frame.lines().len());
     Ok(())

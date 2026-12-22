@@ -2,8 +2,8 @@
 
 use crate::{
     Error, JointId, JointLimits, Rotation, Vector, World,
-    joint::{Native, Origin},
-    math::{conjugate, delta, nonnegative, product, read, to_rotation},
+    joint::{JointEntry, Native},
+    math::{nonnegative, read, to_rotation},
     sys::*,
     world::{check, checked_rotation, checked_vector},
 };
@@ -236,15 +236,6 @@ unsafe fn swing_shape(joint: *const SixDOFConstraint) -> ESwingType {
 }
 
 impl World {
-    fn native_joint(&self, id: &JointId) -> Result<Native, Error> {
-        self.joints.native(id).ok_or(Error::InvalidJoint)
-    }
-
-    fn native_with_origin(&self, id: &JointId) -> Result<(Native, Origin), Error> {
-        let joint = self.joints.native_with_origin(id);
-        joint.ok_or(Error::InvalidJoint)
-    }
-
     fn wake_joint(&mut self, id: &JointId) {
         let joint = self.joint_as_raw(id).expect("checked joint");
         // SAFETY: The joint and its bodies are live, and the world is borrowed exclusively.
@@ -254,7 +245,8 @@ impl World {
     /// Sets a motor's strength and turns it on or off. Wakes the joint's bodies.
     ///
     /// Hinges, sliders and paths have one motor. Swing-twist joints have one for the swing and one
-    /// for the twist. Joints with six degrees of freedom have one for each axis that isn't fixed.
+    /// for the twist. Joints with six degrees of freedom have one for each axis that isn't fixed,
+    /// and those for rotations turn around the axes of the second body.
     pub fn set_joint_motor(
         &mut self,
         id: &JointId,
@@ -262,7 +254,7 @@ impl World {
         mode: MotorMode,
         motor: Motor,
     ) -> Result<(), Error> {
-        let native = self.native_joint(id)?;
+        let native = self.joint(id)?.native;
         let data = motor.data()?;
         let data = &raw const data;
         let state = mode.into();
@@ -311,13 +303,13 @@ impl World {
     /// [`Self::set_joint_motor`] turns a motor on.
     pub fn set_joint_target(&mut self, id: &JointId, target: JointTarget) -> Result<(), Error> {
         let finite = |v: f32| v.is_finite().then_some(v).ok_or(Error::InvalidValue);
-        let (native, origin) = self.native_with_origin(id)?;
+        let &JointEntry { native, origin, .. } = self.joint(id)?;
         // SAFETY: A stored joint is live and the world is borrowed exclusively. Jolt copies the
         // values.
         unsafe {
             match (native, target) {
                 (Native::Hinge(c), JointTarget::Position(v)) => {
-                    let mut angle = finite(v)? - origin.main();
+                    let mut angle = finite(v)? - origin;
                     if !HingeConstraint_HasLimits(c) {
                         // Jolt takes off one turn at a time.
                         angle %= TAU;
@@ -328,7 +320,7 @@ impl World {
                     HingeConstraint_SetTargetAngularVelocity(c, finite(v)?);
                 }
                 (Native::Slider(c), JointTarget::Position(v)) => {
-                    SliderConstraint_SetTargetPosition(c, finite(v)? - origin.main());
+                    SliderConstraint_SetTargetPosition(c, finite(v)? - origin);
                 }
                 (Native::Slider(c), JointTarget::Velocity(v)) => {
                     SliderConstraint_SetTargetVelocity(c, finite(v)?);
@@ -351,15 +343,13 @@ impl World {
                     SwingTwistConstraint_SetTargetAngularVelocityCS(c, &checked_vector(v)?);
                 }
                 (Native::SixDof(c), JointTarget::Translation(v)) => {
-                    let v = delta(checked_vector(v)?, origin.linear());
-                    SixDOFConstraint_SetTargetPositionCS(c, &raw const v);
+                    SixDOFConstraint_SetTargetPositionCS(c, &checked_vector(v)?);
                 }
                 (Native::SixDof(c), JointTarget::LinearVelocity(v)) => {
                     SixDOFConstraint_SetTargetVelocityCS(c, &checked_vector(v)?);
                 }
                 (Native::SixDof(c), JointTarget::Rotation(q)) => {
-                    let q = product(checked_rotation(q)?, conjugate(origin.rotation()));
-                    SixDOFConstraint_SetTargetOrientationCS(c, &raw const q);
+                    SixDOFConstraint_SetTargetOrientationCS(c, &checked_rotation(q)?);
                 }
                 (Native::SixDof(c), JointTarget::AngularVelocity(v)) => {
                     SixDOFConstraint_SetTargetAngularVelocityCS(c, &checked_vector(v)?);
@@ -374,9 +364,8 @@ impl World {
     /// Changes how far a joint can move, and wakes its bodies. The ranges are those of the
     /// [`crate::Joint`] that created it.
     ///
-    /// Hinges and sliders need zero in the new range, and other axes can only be fixed at zero. If
-    /// the axis didn't start with such a range (see [`Self::add_joint_with_frames`]), this holds
-    /// for the middle of the range it started with instead.
+    /// Hinges and sliders need zero in the new range. If the first range didn't include zero (see
+    /// [`Self::add_joint_with_frames`]), they need the middle of that range instead.
     ///
     /// For a swing-twist joint, `Twist` sets the range of the twist and `Swing` isn't supported. For
     /// six degrees of freedom with [`crate::SwingShape::Cone`], the limits around Y and Z must be
@@ -388,17 +377,17 @@ impl World {
         limits: JointLimits,
     ) -> Result<(), Error> {
         let JointLimits { min, max } = limits;
-        let (native, origin) = self.native_with_origin(id)?;
+        let &JointEntry { native, origin, .. } = self.joint(id)?;
         // SAFETY: A stored joint is live and the world is borrowed exclusively. The limits are in
         // the range that each type of constraint accepts.
         unsafe {
             match (native, axis) {
                 (Native::Hinge(c), JointAxis::Main) => {
-                    let limits = origin.hinge(limits)?;
+                    let limits = limits.main(origin, true)?;
                     HingeConstraint_SetLimits(c, limits.min, limits.max);
                 }
                 (Native::Slider(c), JointAxis::Main) => {
-                    let limits = origin.limits(Origin::SLIDER, limits, true)?;
+                    let limits = limits.main(origin, false)?;
                     SliderConstraint_SetLimits(c, limits.min, limits.max);
                 }
                 (Native::Distance(c), JointAxis::Main) => {
@@ -422,26 +411,21 @@ impl World {
                 }
                 (Native::SixDof(c), _) => {
                     let axis = axis.six_dof().ok_or(Error::InvalidJoint)?.0 as usize;
-                    let JointLimits { min, max } = origin.limits(axis, limits, false)?;
-                    if axis > 3 && min != -max && swing_shape(c) == ESwingType::Cone {
-                        return Err(Error::InvalidValue);
-                    }
-                    let (mut low, mut high) = if axis < 3 {
-                        (
-                            read(|v| SixDOFConstraint_GetTranslationLimitsMin_into(c, v)),
-                            read(|v| SixDOFConstraint_GetTranslationLimitsMax_into(c, v)),
-                        )
-                    } else {
-                        (
-                            read(|v| SixDOFConstraint_GetRotationLimitsMin_into(c, v)),
-                            read(|v| SixDOFConstraint_GetRotationLimitsMax_into(c, v)),
-                        )
-                    };
-                    low[axis % 3] = min;
-                    high[axis % 3] = max;
+                    let limits = limits.six_dof(axis)?;
+                    let JointLimits { min, max } = limits;
                     if axis < 3 {
-                        SixDOFConstraint_SetTranslationLimits(c, &raw const low, &raw const high);
+                        let joint = self.joints.get_mut(id).expect("checked joint");
+                        let mut all = joint.translation_limits();
+                        all[axis] = limits;
+                        joint.limit_translation(all);
                     } else {
+                        if axis > 3 && min != -max && swing_shape(c) == ESwingType::Cone {
+                            return Err(Error::InvalidValue);
+                        }
+                        let mut low = read(|v| SixDOFConstraint_GetRotationLimitsMin_into(c, v));
+                        let mut high = read(|v| SixDOFConstraint_GetRotationLimitsMax_into(c, v));
+                        low[axis - 3] = min;
+                        high[axis - 3] = max;
                         SixDOFConstraint_SetRotationLimits(c, &raw const low, &raw const high);
                     }
                 }
@@ -465,7 +449,7 @@ impl World {
         // SAFETY: A stored joint is live and the world is borrowed exclusively. Jolt copies the
         // spring.
         unsafe {
-            match (self.native_joint(id)?, axis) {
+            match (self.joint(id)?.native, axis) {
                 (Native::Hinge(c), JointAxis::Main) => {
                     HingeConstraint_SetLimitsSpringSettings(c, spring);
                 }
@@ -502,7 +486,7 @@ impl World {
         }
         // SAFETY: A stored joint is live and the world is borrowed exclusively.
         unsafe {
-            match (self.native_joint(id)?, axis) {
+            match (self.joint(id)?.native, axis) {
                 (Native::Hinge(c), JointAxis::Main) => {
                     HingeConstraint_SetMaxFrictionTorque(c, max_force);
                 }
@@ -532,10 +516,10 @@ impl World {
     pub fn joint_position(&mut self, id: &JointId) -> Option<f32> {
         // SAFETY: A stored joint and its bodies are live, and the world is borrowed exclusively.
         unsafe {
-            let (native, origin) = self.joints.native_with_origin(id)?;
+            let &JointEntry { native, origin, .. } = self.joints.get(id)?;
             Some(match native {
-                Native::Hinge(c) => HingeConstraint_GetCurrentAngle(c) + origin.main(),
-                Native::Slider(c) => SliderConstraint_GetCurrentPosition(c) + origin.main(),
+                Native::Hinge(c) => HingeConstraint_GetCurrentAngle(c) + origin,
+                Native::Slider(c) => SliderConstraint_GetCurrentPosition(c) + origin,
                 Native::Path(c) => PathConstraint_GetPathFraction(c),
                 Native::Pulley(c) => PulleyConstraint_GetCurrentLength(c),
                 _ => return None,
@@ -548,15 +532,13 @@ impl World {
     pub fn joint_rotation(&mut self, id: &JointId) -> Option<Rotation> {
         // SAFETY: A stored joint and its bodies are live, and the world is borrowed exclusively.
         unsafe {
-            let (native, origin) = self.joints.native_with_origin(id)?;
-            Some(to_rotation(match native {
+            Some(to_rotation(match self.joints.get(id)?.native {
                 Native::SwingTwist(c) => {
                     read(|q| SwingTwistConstraint_GetRotationInConstraintSpace_into(c, q))
                 }
-                Native::SixDof(c) => product(
-                    read(|q| SixDOFConstraint_GetRotationInConstraintSpace_into(c, q)),
-                    origin.rotation(),
-                ),
+                Native::SixDof(c) => {
+                    read(|q| SixDOFConstraint_GetRotationInConstraintSpace_into(c, q))
+                }
                 _ => return None,
             }))
         }
@@ -569,7 +551,7 @@ impl World {
         // SAFETY: A stored joint is live. Only a step, which needs exclusive access, changes its
         // impulses.
         unsafe {
-            match self.joints.native(id)? {
+            match self.joints.get(id)?.native {
                 Native::Fixed(c) => {
                     out.linear = size(|v| FixedConstraint_GetTotalLambdaPosition_into(c, v));
                     out.angular = size(|v| FixedConstraint_GetTotalLambdaRotation_into(c, v));

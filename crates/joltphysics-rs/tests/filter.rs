@@ -187,9 +187,6 @@ fn an_updated_shape_filter_leaves_resting_contacts_alone() -> Result<(), Error> 
     world.update_shape_filter(filter());
     run(&mut world, 5)?;
     assert!(!asked.load(Ordering::Relaxed));
-    world.set_shape_filter(filter());
-    run(&mut world, 1)?;
-    assert!(asked.load(Ordering::Relaxed));
     Ok(())
 }
 

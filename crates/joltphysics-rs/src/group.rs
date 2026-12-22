@@ -28,16 +28,20 @@ unsafe impl Sync for Filter {}
 /// The native filter holds this too, until Jolt has released it.
 struct Pairs {
     members: u32,
-    /// In order, each with the lower member first.
-    listed: Vec<(u32, u32)>,
-    /// Whether each of them collides.
-    collide: Vec<AtomicBool>,
+    /// The listed pairs in the order of their keys, and whether each collides.
+    listed: Vec<(u64, AtomicBool)>,
 }
 
 impl Pairs {
+    /// The same for both orders.
+    fn key(a: u32, b: u32) -> u64 {
+        u64::from(a.min(b)) << 32 | u64::from(a.max(b))
+    }
+
     fn find(&self, a: u32, b: u32) -> Option<&AtomicBool> {
-        let index = self.listed.binary_search(&(a.min(b), a.max(b)));
-        index.ok().map(|index| &self.collide[index])
+        let key = Self::key(a, b);
+        let index = self.listed.binary_search_by_key(&key, |(key, _)| *key);
+        index.ok().map(|index| &self.listed[index].1)
     }
 }
 
@@ -78,16 +82,13 @@ impl GroupFilter {
         if members == 0 || disabled.iter().any(invalid) {
             return Err(Error::InvalidValue);
         }
-        let mut listed: Vec<_> = disabled
-            .iter()
-            .map(|&(a, b)| (a.min(b), a.max(b)))
-            .collect();
-        listed.sort_unstable();
-        listed.dedup();
+        let mut keys: Vec<_> = disabled.iter().map(|&(a, b)| Pairs::key(a, b)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let listed = keys.into_iter().map(|key| (key, AtomicBool::new(false)));
         let pairs = Arc::new(Pairs {
             members,
-            collide: listed.iter().map(|_| AtomicBool::new(false)).collect(),
-            listed,
+            listed: listed.collect(),
         });
         crate::initialize();
         // SAFETY: The callbacks only use the pairs, until Jolt releases the filter. Jolt copies the table.

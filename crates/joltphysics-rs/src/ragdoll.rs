@@ -114,7 +114,7 @@ impl Ragdoll {
                     if matches!(joint, Joint::Gear { .. } | Joint::RackAndPinion { .. }) {
                         return Err(Error::InvalidJoint);
                     }
-                    let joint = joint.settings(JointSpace::World)?;
+                    let (joint, _) = joint.settings(JointSpace::World)?;
                     Ref_TwoBodyConstraintSettings_set(
                         RagdollSettings_Part_mToParent(slot),
                         joint.as_ptr(),

@@ -40,16 +40,6 @@ pub(crate) fn about(axis: [f32; 3], angle: f32) -> [f32; 4] {
     read(|q| unsafe { sys::Quat_sRotation_into(&raw const axis, angle, q) })
 }
 
-/// The rotation by `b`, then by `a`.
-pub(crate) fn product(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    // SAFETY: Both arguments outlive the call.
-    read(|q| unsafe { sys::Quat_mul_Quat_const_into(&raw const a, &raw const b, q) })
-}
-
-pub(crate) fn conjugate([x, y, z, w]: [f32; 4]) -> [f32; 4] {
-    [-x, -y, -z, w]
-}
-
 /// Narrows a difference between positions.
 pub(crate) fn to_local(value: Real) -> f32 {
     #[cfg(jolt_double_precision)]
