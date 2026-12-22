@@ -52,6 +52,12 @@ impl Panics {
     }
 }
 
+/// Releases the object that a native object refers to.
+pub(crate) unsafe extern "C" fn release<T>(data: *mut c_void) {
+    // SAFETY: The native object owned this reference, and Jolt has destroyed it.
+    drop(unsafe { Arc::from_raw(data.cast_const().cast::<T>()) });
+}
+
 impl World {
     /// Resumes the first panic of a step. The step accepted every pair after it, so the next one
     /// asks the filter again.

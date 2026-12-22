@@ -5,7 +5,7 @@
 //! cross native code.
 
 use crate::{
-    callbacks::{lock, share},
+    callbacks::{lock, release, share},
     sys::*,
 };
 use std::{
@@ -336,12 +336,6 @@ pub(crate) unsafe fn created<B>(buffer: *const ComputeBuffer) -> Option<Arc<B>> 
     let buffer = unsafe { share::<Buffer<B>>(ComputeBuffer_callback_data(buffer)) };
     let state = lock(&buffer.state);
     state.created.clone()
-}
-
-/// Releases the object that a native object refers to.
-unsafe extern "C" fn release<T>(data: *mut c_void) {
-    // SAFETY: The native object owned this reference, and Jolt has destroyed it.
-    drop(unsafe { Arc::from_raw(data.cast_const().cast::<T>()) });
 }
 
 unsafe fn wrap<B>(buffer: Arc<Buffer<B>>) -> Owned<ComputeBuffer> {

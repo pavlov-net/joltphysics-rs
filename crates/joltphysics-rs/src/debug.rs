@@ -1,4 +1,5 @@
 use crate::{Position, World, sys};
+use std::{ffi::c_void, ops::Range};
 pub use sys::{DebugLine, DebugTriangle};
 
 /// How to color bodies.
@@ -139,11 +140,43 @@ pub struct DebugText<'a> {
     pub text: &'a [u8],
 }
 
+/// Which geometry of a frame shows one body, to draw it in another place for example. Joints belong
+/// to no body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugBody {
+    /// Bits of the body's ID.
+    pub body: u32,
+    /// Indices into [`DebugFrame::triangles`].
+    pub triangles: Range<usize>,
+    /// Indices into [`DebugFrame::lines`].
+    pub lines: Range<usize>,
+    /// Indices into [`DebugFrame::text`].
+    pub text: Range<usize>,
+}
+
+/// Notes where the geometry of a body starts.
+unsafe extern "C" fn mark(frame: *mut c_void, body: *const sys::Body) -> bool {
+    // SAFETY: Jolt draws on the thread that calls `DebugFrame::capture`, which passes its own frame,
+    // and only borrows it between bodies. The body is live.
+    unsafe {
+        let frame = &mut *frame.cast::<DebugFrame>();
+        let [triangles, lines, text] = frame.counts();
+        frame.bodies.push(DebugBody {
+            body: sys::Body_GetID(body),
+            triangles: triangles..triangles,
+            lines: lines..lines,
+            text: text..text,
+        });
+    }
+    true
+}
+
 /// A frame of world-space geometry. Colors are RGBA bytes. Geometry remains
 /// available across simulation steps and can outlive the original world.
 pub struct DebugFrame {
     capture: sys::Owned<sys::DebugCapture>,
     settings: sys::Owned<sys::BodyManager_DrawSettings>,
+    bodies: Vec<DebugBody>,
 }
 
 impl Default for DebugFrame {
@@ -154,6 +187,7 @@ impl Default for DebugFrame {
             Self {
                 capture: sys::DebugCapture_new(),
                 settings: sys::BodyManager_DrawSettings_new(),
+                bodies: Vec::new(),
             }
         }
     }
@@ -243,15 +277,39 @@ impl DebugFrame {
                 p,
                 settings.soft_body_predicted_bounds,
             );
-            sys::DebugCapture_draw(
-                self.capture.as_ptr(),
+            self.bodies.clear();
+            let frame = &raw mut *self;
+            let filter = sys::BodyDrawFilter_from_callbacks(
+                frame.cast(),
+                &sys::BodyDrawFilterCallbacks {
+                    ShouldDraw: Some(mark),
+                },
+            );
+            sys::DebugCapture_draw_filtered(
+                (*frame).capture.as_ptr(),
                 world.as_raw(),
                 p,
                 settings.joints,
                 settings.joint_limits,
                 settings.joint_reference_frames,
+                filter.as_ptr(),
             );
         }
+        // Bodies come last, one after the other.
+        let [mut triangles, mut lines, mut text] = self.counts();
+        for body in self.bodies.iter_mut().rev() {
+            body.triangles.end = std::mem::replace(&mut triangles, body.triangles.start);
+            body.lines.end = std::mem::replace(&mut lines, body.lines.start);
+            body.text.end = std::mem::replace(&mut text, body.text.start);
+        }
+    }
+
+    fn counts(&self) -> [usize; 3] {
+        [
+            self.triangles().len(),
+            self.lines().len(),
+            self.text().len(),
+        ]
     }
 
     // The capture owns all four arrays until the next exclusive borrow.
@@ -263,6 +321,12 @@ impl DebugFrame {
             // this borrow.
             unsafe { std::slice::from_raw_parts(data, len) }
         }
+    }
+
+    /// The bodies in the world, with their part of the triangles, lines and labels. They follow each
+    /// other, and what shows joints comes before the first.
+    pub fn bodies(&self) -> &[DebugBody] {
+        &self.bodies
     }
 
     /// The captured lines.

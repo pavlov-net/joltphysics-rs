@@ -34,6 +34,12 @@ pub(crate) fn rotate(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     read(|v| unsafe { sys::Quat_mul_Vec3_const_into(&raw const rotation, &raw const vector, v) })
 }
 
+/// The rotation around a unit axis.
+pub(crate) fn about(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    // SAFETY: The axis outlives the call.
+    read(|q| unsafe { sys::Quat_sRotation_into(&raw const axis, angle, q) })
+}
+
 /// Narrows a difference between positions.
 pub(crate) fn to_local(value: Real) -> f32 {
     #[cfg(jolt_double_precision)]

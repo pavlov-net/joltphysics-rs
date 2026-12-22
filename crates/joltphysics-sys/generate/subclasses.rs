@@ -67,6 +67,7 @@ impl<'tu> Generator<'tu> {
                 | "GroupFilter"
                 | "BroadPhaseLayerInterface"
                 | "BodyFilter"
+                | "BodyDrawFilter"
                 | "ShapeFilter"
                 | "SimShapeFilter"
                 | "ObjectLayerFilter"

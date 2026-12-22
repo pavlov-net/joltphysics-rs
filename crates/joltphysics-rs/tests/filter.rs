@@ -5,12 +5,12 @@ mod common;
 use common::run;
 use jolt::{
     BodySettings, CompoundPart, Contact, ContactListener, ContactSettings, Error, Motion, Shape,
-    Workers, World, WorldSettings, WorldState,
+    ShapePart, Workers, World, WorldSettings, WorldState,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -163,6 +163,30 @@ fn a_shape_filter_decides_for_each_part() -> Result<(), Error> {
         run(&mut world, 5)?;
         assert_eq!(falls(&world), [false; 3]);
     }
+    Ok(())
+}
+
+#[test]
+fn an_updated_shape_filter_leaves_resting_contacts_alone() -> Result<(), Error> {
+    let mut world = World::new();
+    world.add_box([0., -1., 0.], [5., 1., 5.], Motion::Static)?;
+    let mut settings = BodySettings::new([0., 0.5, 0.], Motion::Dynamic);
+    settings.allow_sleeping = false;
+    world.add_body(&Shape::cuboid([0.5; 3])?, settings)?;
+    let asked = Arc::new(AtomicBool::new(false));
+    let filter = || {
+        let asked = Arc::clone(&asked);
+        move |_: ShapePart, _: ShapePart| {
+            asked.store(true, Ordering::Relaxed);
+            true
+        }
+    };
+    world.set_shape_filter(filter());
+    run(&mut world, 60)?;
+    assert!(asked.swap(false, Ordering::Relaxed));
+    world.update_shape_filter(filter());
+    run(&mut world, 5)?;
+    assert!(!asked.load(Ordering::Relaxed));
     Ok(())
 }
 

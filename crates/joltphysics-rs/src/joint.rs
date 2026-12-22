@@ -1,22 +1,25 @@
 //! Mechanical constraints between rigid bodies.
 
 use crate::{
-    BodyId, Error, Motion, Position, Real, Rotation, Vector, World,
+    BodyId, Error, JointTarget, Motion, Position, Real, Rotation, Vector, World,
     handles::{Handle, Store},
-    math::{read, rotate, to_local, to_position, to_rotation, to_vector},
+    math::{about, delta, read, rotate, to_local, to_position, to_rotation, to_vector},
     shape::center_of_mass,
     sys::*,
-    world::{checked_position, checked_rotation},
+    world::{check, checked_position, checked_rotation},
 };
 use std::{
     collections::HashMap,
-    f32::consts::PI,
+    f32::consts::{PI, TAU},
     ptr::{self, NonNull},
 };
 
-/// Anchors and axes are in world space. Distances use meters and angles use radians.
-/// The initial relative orientation defines zero rotation. With
-/// [`World::add_joint_with_frames`], the frames replace world space and define zero instead.
+/// Anchors and axes are in world space. Distances use meters and angles use radians. A range of at
+/// least a full turn doesn't limit an angle.
+///
+/// The initial pose of the bodies defines zero, which the limits of a hinge or slider must include.
+/// Those of a hinge stop at half a turn to each side of it. With [`World::add_joint_with_frames`],
+/// the frames replace world space and define zero instead, and any range works.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Joint {
@@ -38,24 +41,24 @@ pub enum Joint {
         /// Maximum distance.
         max: f32,
     },
-    /// Rotate about one axis through the anchor. Limits must include zero.
+    /// Rotate about one axis through the anchor.
     Hinge {
         /// World-space point that the axis passes through.
         anchor: Position,
         /// World-space axis of any nonzero length.
         axis: Vector,
-        /// Lowest angle, from -π through zero.
+        /// Lowest angle.
         min_angle: f32,
-        /// Highest angle, from zero through π.
+        /// Highest angle, above the lowest.
         max_angle: f32,
     },
     /// Slide along an axis from the initial position without rotating.
     Slider {
         /// World-space axis of any nonzero length.
         axis: Vector,
-        /// Lowest displacement, zero or less.
+        /// Lowest displacement.
         min: f32,
-        /// Highest displacement, zero or more.
+        /// Highest displacement, above the lowest.
         max: f32,
     },
     /// Allow free twist about the axis and limit the angle between the two axes.
@@ -93,7 +96,9 @@ pub enum Joint {
         x_axis: Vector,
         /// World-space Y axis of the joint, across the X axis.
         y_axis: Vector,
-        /// Meters along X, Y and Z, then radians between -π and π around them.
+        /// Meters along X, Y and Z, then radians between -π and π around them. An axis stays where
+        /// both of its limits are the same. The rotation is a twist around X, then a swing around
+        /// an axis between Y and Z.
         limits: [JointLimits; 6],
         /// How rotations around Y and Z combine. A cone needs symmetric limits for both.
         swing: SwingShape,
@@ -240,14 +245,64 @@ impl JointLimits {
         min <= self.min && self.min <= self.max && self.max <= max
     }
 
-    /// A joint with six degrees of freedom only fixes an axis at zero.
-    pub(crate) fn valid_axis(self, axis: usize) -> bool {
-        let end = if axis < 3 || self == Self::FREE {
+    /// No limits at all if the ends are a full turn apart. Jolt couldn't tell those just below from
+    /// them.
+    fn angle(self) -> Self {
+        if self.max - self.min > TAU - 1e-4 {
+            Self::FREE
+        } else {
+            self
+        }
+    }
+
+    /// The limits for Jolt of an axis with six degrees of freedom, in the order of
+    /// [`Joint::SixDof`].
+    pub(crate) fn six_dof(self, axis: usize) -> Result<Self, Error> {
+        let limits = if axis < 3 { self } else { self.angle() };
+        let end = if axis < 3 || limits == Self::FREE {
             f32::MAX
         } else {
             PI
         };
-        self.within(-end, end) && (self.min < self.max || self == Self::FIXED)
+        check(limits.within(-end, end))?;
+        Ok(limits)
+    }
+
+    /// What a hinge or slider with these limits measures at Jolt's zero, where it starts and which
+    /// its limits must include. This is zero if they do, and otherwise their middle, or their end if
+    /// there is only one.
+    fn origin(self, turns: bool) -> f32 {
+        if self.main(0., turns).is_ok() {
+            0.
+        } else if self.min == -f32::MAX {
+            self.max
+        } else if self.max == f32::MAX {
+            self.min
+        } else {
+            f32::midpoint(self.min, self.max)
+        }
+    }
+
+    /// The limits for Jolt of a hinge, which turns, or a slider.
+    pub(crate) fn main(self, origin: f32, turns: bool) -> Result<Self, Error> {
+        let Self { min, max } = if turns { self.angle() } else { self };
+        // Ends that don't limit anything stay.
+        let [min, max] = [min, max].map(|end| {
+            if end.abs() == f32::MAX {
+                end
+            } else {
+                end - origin
+            }
+        });
+        let limits = Self::new(min, max);
+        check(min <= 0. && max >= 0. && min < max)?;
+        if turns && limits == Self::FREE {
+            // Half a turn to each side is free too.
+            return Ok(Self::new(-PI, PI));
+        }
+        let end = if turns { PI } else { f32::MAX };
+        check(limits.within(-end, end))?;
+        Ok(limits)
     }
 }
 
@@ -406,11 +461,12 @@ impl Joint {
         }
     }
 
-    /// The caller must have registered Jolt's allocator.
+    /// Creates the native settings. Also returns what a hinge or slider measures at Jolt's zero. The
+    /// caller must have registered Jolt's allocator.
     pub(crate) unsafe fn settings(
         self,
         space: JointSpace,
-    ) -> Result<Owned<TwoBodyConstraintSettings>, Error> {
+    ) -> Result<(Owned<TwoBodyConstraintSettings>, f32), Error> {
         // Creates native settings with these fields and Jolt's defaults for the others.
         macro_rules! native {
             ($data:ident { $($field:ident: $value:expr,)* }) => {{
@@ -426,7 +482,8 @@ impl Joint {
         }
         // The bodies' own positions define zero in world space.
         let detect = matches!(space, JointSpace::World);
-        Ok(match self {
+        let mut origin = 0.;
+        let settings = match self {
             Joint::Fixed => {
                 let [point1, point2] = space.points(Position::default())?;
                 let [x1, x2] = space.axes([1., 0., 0.])?;
@@ -470,42 +527,47 @@ impl Joint {
                 min_angle,
                 max_angle,
             } => {
-                if !spans_zero(min_angle, max_angle, PI) {
-                    return Err(Error::InvalidValue);
+                let limits = JointLimits::new(min_angle, max_angle);
+                if !detect {
+                    origin = limits.origin(true);
                 }
+                let limits = limits.main(origin, true)?;
                 let axis = unit_axis(axis)?;
                 let [point1, point2] = space.points(anchor)?;
                 let [axis1, axis2] = space.axes(axis)?;
-                let [normal1, normal2] = space.axes(perpendicular(axis))?;
+                let normal = perpendicular(axis);
+                let turned = rotate(about(axis, -origin), normal);
                 native!(HingeConstraintSettingsData {
                     mPoint1: point1,
                     mPoint2: point2,
                     mHingeAxis1: axis1,
                     mHingeAxis2: axis2,
-                    mNormalAxis1: normal1,
-                    mNormalAxis2: normal2,
-                    mLimitsMin: min_angle,
-                    mLimitsMax: max_angle,
+                    mNormalAxis1: space.axis(0, normal)?,
+                    mNormalAxis2: space.axis(1, turned)?,
+                    mLimitsMin: limits.min,
+                    mLimitsMax: limits.max,
                 })
             }
             Joint::Slider { axis, min, max } => {
-                if !spans_zero(min, max, f32::MAX) {
-                    return Err(Error::InvalidValue);
+                let limits = JointLimits::new(min, max);
+                if !detect {
+                    origin = limits.origin(false);
                 }
+                let limits = limits.main(origin, false)?;
                 let axis = unit_axis(axis)?;
-                let [point1, point2] = space.points(Position::default())?;
+                let start = axis.map(|x| Real::from(x * origin));
                 let [axis1, axis2] = space.axes(axis)?;
                 let [normal1, normal2] = space.axes(perpendicular(axis))?;
                 native!(SliderConstraintSettingsData {
                     mAutoDetectPoint: detect,
-                    mPoint1: point1,
-                    mPoint2: point2,
+                    mPoint1: space.point(0, to_position(start))?,
+                    mPoint2: space.point(1, Position::default())?,
                     mSliderAxis1: axis1,
                     mSliderAxis2: axis2,
                     mNormalAxis1: normal1,
                     mNormalAxis2: normal2,
-                    mLimitsMin: min,
-                    mLimitsMax: max,
+                    mLimitsMin: limits.min,
+                    mLimitsMax: limits.max,
                 })
             }
             Joint::Cone {
@@ -567,11 +629,11 @@ impl Joint {
                 limits,
                 swing,
             } => {
-                if !limits.iter().enumerate().all(|(i, l)| l.valid_axis(i))
-                    || (swing == SwingShape::Cone && limits[4..].iter().any(|l| l.min != -l.max))
-                {
-                    return Err(Error::InvalidValue);
+                let mut limits = limits;
+                for (axis, limits) in limits.iter_mut().enumerate() {
+                    *limits = limits.six_dof(axis)?;
                 }
+                check(swing != SwingShape::Cone || limits[4..].iter().all(|l| l.min == -l.max))?;
                 let (x_axis, y_axis) = unit_axes(x_axis, y_axis)?;
                 let [point1, point2] = space.points(anchor)?;
                 let [x1, x2] = space.axes(x_axis)?;
@@ -637,7 +699,8 @@ impl Joint {
                     mRatio: ratio,
                 })
             }
-        })
+        };
+        Ok((settings, origin))
     }
 }
 
@@ -647,11 +710,6 @@ fn check_ratio(ratio: f32) -> Result<(), Error> {
     } else {
         Err(Error::InvalidValue)
     }
-}
-
-/// Hinges and sliders start at zero and need room to move.
-pub(crate) fn spans_zero(min: f32, max: f32, end: f32) -> bool {
-    (-end..=0.).contains(&min) && (0.0..=end).contains(&max) && min < max
 }
 
 fn unit(v: [f64; 3]) -> Result<[f64; 3], Error> {
@@ -778,15 +836,92 @@ impl Native {
     }
 }
 
-struct JointEntry {
+pub(crate) struct JointEntry {
     first: Endpoint,
     second: Option<Endpoint>,
     // ConstraintManager owns the native constraint until removal.
     joint: NonNull<TwoBodyConstraint>,
-    native: Native,
+    pub(crate) native: Native,
+    /// What a hinge or slider measures at Jolt's zero.
+    pub(crate) origin: f32,
+    /// Where a joint with six degrees of freedom holds all of its translation, and all of its
+    /// rotation, if its native limits say something else.
+    held: [Option<[f32; 3]>; 2],
+}
+
+/// The angles that Jolt takes if all of the rotation is held: around X, then Y, then Z. The limits
+/// of a pyramid mean a twist around X, then one swing.
+fn euler_angles([twist, y, z]: [f32; 3]) -> [f32; 3] {
+    let [(sin_y, cos_y), (sin_z, cos_z)] = [y, z].map(|angle| (0.5 * angle).sin_cos());
+    let swing = [0., sin_y * cos_z, cos_y * sin_z, cos_y * cos_z];
+    let twist = about([1., 0., 0.], twist);
+    // SAFETY: The arguments outlive the calls.
+    unsafe {
+        let swing = read(|q| Quat_Normalized_into(&raw const swing, q));
+        let turn = read(|q| Quat_mul_Quat_const_into(&raw const swing, &raw const twist, q));
+        read(|v| Quat_GetEulerAngles_into(&raw const turn, v))
+    }
 }
 
 impl JointEntry {
+    /// The limits of a joint with six degrees of freedom: its translation, or its rotation.
+    pub(crate) fn axis_limits(&self, turns: bool) -> [JointLimits; 3] {
+        let Native::SixDof(joint) = self.native else {
+            unreachable!("only such joints have six limits");
+        };
+        if let Some(held) = self.held[usize::from(turns)] {
+            return held.map(|value| JointLimits::new(value, value));
+        }
+        std::array::from_fn(|i| {
+            let axis = SixDOFConstraintSettings_EAxis((i + 3 * usize::from(turns)) as _);
+            // SAFETY: A stored entry has a live constraint.
+            unsafe {
+                JointLimits::new(
+                    SixDOFConstraint_GetLimitsMin(joint, axis),
+                    SixDOFConstraint_GetLimitsMax(joint, axis),
+                )
+            }
+        })
+    }
+
+    /// Sets what [`Self::axis_limits`] returns.
+    pub(crate) fn limit_axes(&mut self, turns: bool, limits: [JointLimits; 3]) {
+        let Native::SixDof(joint) = self.native else {
+            unreachable!("only such joints have six limits");
+        };
+        let [low, high] = [limits.map(|l| l.min), limits.map(|l| l.max)];
+        let held = (low == high).then_some(low);
+        if turns {
+            let held = held.filter(|[_, y, z]| *y != 0. && *z != 0.);
+            let [low, high] = held.map_or([low, high], |held| [euler_angles(held); 2]);
+            // SAFETY: A stored entry has a live constraint. Jolt copies the values.
+            unsafe { SixDOFConstraint_SetRotationLimits(joint, &raw const low, &raw const high) };
+            self.held[1] = held;
+            return;
+        }
+        // Where all of the translation is held, Jolt turns the first body about the attachment
+        // itself instead of the point that the limits give. So the attachment moves there until an
+        // axis is released.
+        let held = held.filter(|held| *held != [0.; 3]);
+        let [from, to] = [self.held[0], held].map(Option::unwrap_or_default);
+        // SAFETY: As above.
+        unsafe {
+            let frame = read(|m| SixDOFConstraint_GetConstraintToBody1Matrix_into(joint, m));
+            // Jolt subtracts this from the attachment.
+            let back = delta(from, to);
+            let back = std::array::from_fn(|row| {
+                (0..3)
+                    .map(|column| frame[4 * column + row] * back[column])
+                    .sum()
+            });
+            let first = self.first.body.bits();
+            Constraint_NotifyShapeChanged(self.constraint(), first, &raw const back);
+            let [low, high] = [low, high].map(|ends| delta(ends, to));
+            SixDOFConstraint_SetTranslationLimits(joint, &raw const low, &raw const high);
+        }
+        self.held[0] = held;
+    }
+
     fn constraint(&self) -> *mut Constraint {
         // SAFETY: Jolt keeps the constraint until `remove_joint` has taken its entry.
         unsafe { TwoBodyConstraint_as_Constraint(self.joint.as_ptr()) }
@@ -811,7 +946,7 @@ impl Joints {
     ) -> JointId {
         // SAFETY: The caller supplies a live constraint.
         let native = unsafe { Native::new(joint.as_ptr()) };
-        JointId(self.entries.insert_with(|id| {
+        let id = JointId(self.entries.insert_with(|id| {
             let mut attach = |body: &BodyId| {
                 let list = self.by_body.entry(body.bits()).or_default();
                 let slot = list.len();
@@ -826,8 +961,25 @@ impl Joints {
                 second: second.map(attach),
                 joint,
                 native,
+                origin: 0.,
+                held: [None; 2],
             }
-        }))
+        }));
+        if matches!(native, Native::SixDof(_)) {
+            let entry = self.get_mut(&id).expect("new joint");
+            for turns in [false, true] {
+                entry.limit_axes(turns, entry.axis_limits(turns));
+            }
+        }
+        id
+    }
+
+    pub(crate) fn get(&self, id: &JointId) -> Option<&JointEntry> {
+        self.entries.get(&id.0)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &JointId) -> Option<&mut JointEntry> {
+        self.entries.get_mut(&id.0)
     }
 
     fn detach(&mut self, endpoint: &Endpoint) {
@@ -871,16 +1023,10 @@ impl Joints {
     pub(crate) fn has_gears(&self, body: &BodyId) -> bool {
         self.by_body.get(&body.bits()).is_some_and(|joints| {
             joints.iter().any(|id| {
-                matches!(
-                    self.native(id),
-                    Some(Native::Gear(_) | Native::RackAndPinion(_))
-                )
+                let joint = self.get(id).expect("connected joint");
+                matches!(joint.native, Native::Gear(_) | Native::RackAndPinion(_))
             })
         })
-    }
-
-    pub(crate) fn native(&self, id: &JointId) -> Option<Native> {
-        Some(self.entries.get(&id.0)?.native)
     }
 
     pub(crate) unsafe fn shape_delta(
@@ -925,6 +1071,10 @@ impl World {
     /// and axes of the joint are in the space of the frames, which it pulls together. Its limits
     /// and motors measure how far the second frame has moved from the first. Without a second body,
     /// the second frame is in world space. So are the fixed points of a pulley, in either case.
+    ///
+    /// Jolt can't start a hinge or slider outside of its limits, or limit a hinge more than half a
+    /// turn from where it starts. Such a joint attaches elsewhere, so that the native one has the
+    /// middle of the range at zero. The functions of this crate still measure from the frames.
     pub fn add_joint_with_frames(
         &mut self,
         first: &BodyId,
@@ -958,8 +1108,14 @@ impl World {
             }
         }
         // SAFETY: Creating the world registered Jolt's allocator.
-        let settings = unsafe { joint.settings(space)? };
-        Ok(self.connect(first, second, false, &settings))
+        let (settings, origin) = unsafe { joint.settings(space)? };
+        let id = self.connect(first, second, false, &settings);
+        if origin != 0. {
+            self.joints.get_mut(&id).expect("new joint").origin = origin;
+            // A new motor's target is zero, for other joints because Jolt starts with that.
+            self.set_joint_target(&id, JointTarget::Position(0.))?;
+        }
+        Ok(id)
     }
 
     pub(crate) fn check_joint_bodies(
@@ -1025,19 +1181,23 @@ impl World {
     /// Stops a [`Joint::Gear`] or [`Joint::RackAndPinion`] from drifting, by comparing the angles
     /// of the joints that hold its bodies. Pass the hinge of the first body, then the hinge or
     /// slider of the second, along the same axes. The gears must be second in those joints, so
-    /// attach them to a static body rather than to the world.
+    /// attach them to a static body rather than to the world. Neither may attach elsewhere because
+    /// of its limits, as [`Self::add_joint_with_frames`] explains.
     pub fn link_gears(
         &mut self,
         gears: &JointId,
         first: &JointId,
         second: &JointId,
     ) -> Result<(), Error> {
-        let entry = |id: &JointId| self.joints.entries.get(&id.0).ok_or(Error::InvalidJoint);
-        let (native, a, b) = (entry(gears)?.native, entry(first)?, entry(second)?);
+        let native = self.joint(gears)?.native;
+        let (a, b) = (self.joint(first)?, self.joint(second)?);
         match (native, a.native, b.native) {
             (Native::Gear(_), Native::Hinge(_), Native::Hinge(_))
             | (Native::RackAndPinion(_), Native::Hinge(_), Native::Slider(_)) => {}
             _ => return Err(Error::InvalidJoint),
+        }
+        if a.origin != 0. || b.origin != 0. {
+            return Err(Error::InvalidJoint);
         }
         let (first_gear, second_gear) = self.joint_bodies(gears).expect("checked joint");
         for (hinge, gear) in [(first, Some(first_gear)), (second, second_gear)] {
@@ -1058,7 +1218,7 @@ impl World {
     /// The native constraint, until the joint is removed. Raw operations must keep it in the world
     /// and preserve its bodies.
     pub fn joint_as_raw(&self, id: &JointId) -> Option<*mut TwoBodyConstraint> {
-        Some(self.joints.entries.get(&id.0)?.joint.as_ptr())
+        Some(self.joints.get(id)?.joint.as_ptr())
     }
 
     /// The number of joints in this world.
@@ -1068,28 +1228,38 @@ impl World {
 
     /// Whether the joint is still in this world.
     pub fn contains_joint(&self, id: &JointId) -> bool {
-        self.joints.entries.get(&id.0).is_some()
+        self.joints.get(id).is_some()
     }
 
     /// The bodies connected by a joint. The second is None if it is attached to the world.
     pub fn joint_bodies(&self, id: &JointId) -> Option<(&BodyId, Option<&BodyId>)> {
-        let entry = self.joints.entries.get(&id.0)?;
+        let entry = self.joints.get(id)?;
         Some((
             &entry.first.body,
             entry.second.as_ref().map(|end| &end.body),
         ))
     }
 
+    pub(crate) fn joint(&self, id: &JointId) -> Result<&JointEntry, Error> {
+        self.joints.get(id).ok_or(Error::InvalidJoint)
+    }
+
+    /// The joints connected to a body, in no particular order.
+    pub fn body_joints(&self, body: &BodyId) -> &[JointId] {
+        let joints = self.joints.by_body.get(&self.id(body));
+        joints.map_or(&[], Vec::as_slice)
+    }
+
     /// Whether a joint is enabled, or None if it is no longer present.
     pub fn joint_enabled(&self, id: &JointId) -> Option<bool> {
-        let entry = self.joints.entries.get(&id.0)?;
+        let entry = self.joints.get(id)?;
         // SAFETY: A stored entry has a live constraint.
         Some(unsafe { Constraint_GetEnabled(entry.constraint()) })
     }
 
     /// Returns false for a removed joint or one belonging to another world.
     pub fn set_joint_enabled(&mut self, id: &JointId, enabled: bool) -> bool {
-        let Some(entry) = self.joints.entries.get(&id.0) else {
+        let Some(entry) = self.joints.get(id) else {
             return false;
         };
         // SAFETY: A stored entry has a live constraint, and the world is borrowed exclusively.
@@ -1120,13 +1290,7 @@ impl World {
     }
 
     pub(crate) fn remove_body_joints(&mut self, body: &BodyId) {
-        while let Some(last) = self
-            .joints
-            .by_body
-            .get(&body.bits())
-            .and_then(|list| list.last())
-            .cloned()
-        {
+        while let Some(last) = self.body_joints(body).last().cloned() {
             self.remove_joint(&last);
         }
     }

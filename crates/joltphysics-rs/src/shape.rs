@@ -12,6 +12,9 @@ use std::{
 /// Jolt's default rounding radius in meters.
 pub const DEFAULT_CONVEX_RADIUS: f32 = 0.05;
 
+/// How many different materials a mesh can hold.
+pub const MAX_MESH_MATERIALS: usize = 1 << 5;
+
 /// A missing vertex. All height field triangles touching it are omitted.
 pub const HEIGHT_FIELD_HOLE: f32 = f32::MAX;
 
@@ -87,9 +90,6 @@ impl<'a> CompoundPart<'a> {
         }
     }
 }
-
-/// The materials that a mesh can hold.
-const MAX_MESH_MATERIALS: usize = 1 << 5;
 
 /// A name whose address tells our materials from any others.
 static MATERIAL_NAME: &CStr = c"material";
@@ -256,23 +256,26 @@ impl Shape {
         self.0.native.as_ptr()
     }
 
-    /// Whether only static bodies can use this shape, as with meshes and height fields.
+    /// Whether a body needs an explicit mass and inertia to move with this shape, as with meshes,
+    /// planes and height fields.
     pub fn must_be_static(&self) -> bool {
         // SAFETY: The handle keeps the shape alive.
         unsafe { Shape_MustBeStatic(self.as_raw()) }
     }
 
-    /// Gives a convex shape or a plane a material, which contacts report. The number is your own,
-    /// such as an index into a table of friction values. Fails if other handles or shapes share
-    /// this one.
+    /// Gives a convex shape or a plane a material, which contacts report. So does one that another
+    /// shape scales or moves, as [`Self::rotated_translated`] does. The number is your own, such as
+    /// an index into a table of friction values. Fails if other handles or shapes share this one.
     pub fn with_material(mut self, material: u32) -> Result<Self, ShapeError> {
-        let shape = self.0.native.as_ptr();
-        // SAFETY: Nothing else refers to the shape, so it isn't published yet. It retains the
-        // material, and its type allows the downcasts.
+        // SAFETY: Nothing else refers to the shapes, so they aren't published yet. They retain the
+        // material and each other, and their types allow the downcasts.
         unsafe {
-            if Arc::get_mut(&mut self.0).is_none() || Shape_GetRefCount(shape) != 1 {
+            let shared = |shape: *const _| Shape_GetRefCount(shape) != 1;
+            if Arc::get_mut(&mut self.0).is_none() || unwrap(self.as_raw()).any(shared) {
                 return Err(InvalidInput("a shared shape can't change its material"));
             }
+            let shape = unwrap(self.as_raw()).last().expect("starts with itself");
+            let shape = shape.cast_mut();
             let material = new_material(material);
             match Shape_GetType(shape) {
                 EShapeType::Convex => {
@@ -653,7 +656,8 @@ impl Shape {
     }
 
     /// As with `mesh`, with a material for each triangle, which contacts report. The numbers are
-    /// your own, as in [`Self::with_material`]. A mesh can hold 32 different ones.
+    /// your own, as in [`Self::with_material`]. A mesh can hold [`MAX_MESH_MATERIALS`] different
+    /// ones.
     pub fn mesh_with_materials<P: Copy + Into<[f32; 3]>>(
         vertices: &[P],
         triangles: &[[u32; 3]],

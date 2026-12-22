@@ -107,14 +107,6 @@ struct Query final : BroadPhaseLayerFilter, ObjectLayerFilter, BodyFilter, Shape
         return id.GetIndexAndSequenceNumber() != settings.excluded;
     }
     using ShapeFilter::ShouldCollide;
-    static bool needs_convex(const Shape *shape) {
-        EShapeType t = shape->GetType();
-        return t == EShapeType::Mesh || t == EShapeType::HeightField ||
-               t == EShapeType::SoftBody || t == EShapeType::Plane;
-    }
-    bool ShouldCollide(const Shape *a, const SubShapeID &, const Shape *b, const SubShapeID &) const override {
-        return !needs_convex(a) || !needs_convex(b);
-    }
 
     EBackFaceMode back_faces() const {
         return settings.back_faces ? EBackFaceMode::CollideWithBackFaces : EBackFaceMode::IgnoreBackFaces;

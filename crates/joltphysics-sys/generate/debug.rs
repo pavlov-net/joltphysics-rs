@@ -65,7 +65,7 @@ static Renderer &renderer() {
 }
 
 static void capture(Frame *out, PhysicsSystem *world, const BodyManager::DrawSettings *settings,
-                    bool constraints, bool limits, bool axes) {
+                    bool constraints, bool limits, bool axes, const BodyDrawFilter *bodies) {
     // NextFrame swaps shared geometry caches.
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -75,10 +75,10 @@ static void capture(Frame *out, PhysicsSystem *world, const BodyManager::DrawSet
     out->labels.clear();
     out->text.clear();
     sink = out;
-    world->DrawBodies(*settings, &r);
     if (constraints) world->DrawConstraints(&r);
     if (limits) world->DrawConstraintLimits(&r);
     if (axes) world->DrawConstraintReferenceFrame(&r);
+    world->DrawBodies(*settings, &r, bodies);
     sink = nullptr;
     r.NextFrame();
 }
@@ -112,19 +112,27 @@ pub struct DebugLabel {{ pub position: [{real}; 3], pub color: [u8; 4], pub heig
             &Abi::class("JPH::DebugRendererSimple").ptr(false),
             "return &JoltCapture::renderer()",
         );
-        let flag = Abi::bool();
+        let mut arguments = vec![
+            frame.ptr(false),
+            Abi::class("JPH::PhysicsSystem").ptr(false),
+            Abi::class("JPH::BodyManager::DrawSettings").ptr(true),
+            Abi::bool(),
+            Abi::bool(),
+            Abi::bool(),
+        ];
         self.emit(
             "DebugCapture_draw",
-            &[
-                frame.ptr(false),
-                Abi::class("JPH::PhysicsSystem").ptr(false),
-                Abi::class("JPH::BodyManager::DrawSettings").ptr(true),
-                flag.clone(),
-                flag.clone(),
-                flag,
-            ],
+            &arguments,
             &Abi::void(),
-            "JoltCapture::capture(a0, a1, a2, a3, a4, a5)",
+            "JoltCapture::capture(a0, a1, a2, a3, a4, a5, nullptr)",
+        );
+        arguments.push(Abi::class("JPH::BodyDrawFilter").ptr(true));
+        self.docs.insert("DebugCapture_draw_filtered".into(), "Draws the constraints, then the bodies that the filter accepts. Jolt asks about each body just before it draws it.".into());
+        self.emit(
+            "DebugCapture_draw_filtered",
+            &arguments,
+            &Abi::void(),
+            "JoltCapture::capture(a0, a1, a2, a3, a4, a5, a6)",
         );
         for (name, element) in [
             ("lines", Abi::new("JoltCapture::Line", "DebugLine")),

@@ -1,8 +1,11 @@
 //! Body properties, motion and forces.
 
+mod common;
+
+use common::run;
 use jolt::{
     Activation, BodySettings, CompoundPart, Contact, ContactListener, ContactSettings, Error,
-    Inertia, Motion, MotionQuality, Real, RemovedContact, Shape, World, WorldSettings,
+    Fluid, Inertia, Motion, MotionQuality, Real, RemovedContact, Shape, World, WorldSettings,
 };
 
 const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -266,7 +269,12 @@ fn an_explicit_inertia_turns_with_its_principal_axes() -> Result<(), Error> {
         assert!(close(linear, 0.5), "{linear}");
     }
 
-    for moments in [[1., 0., 1.], [-1., 1., 1.], [f32::NAN, 1., 1.], [1e-7; 3]] {
+    settings.inertia = Some(Inertia::new([1e-9; 3], IDENTITY));
+    settings.max_angular_velocity = 1e10;
+    let (angular, _) = spin(&mut world, settings, 0)?;
+    assert!(close(angular * 1e-9, 1.), "{angular}");
+
+    for moments in [[1., 0., 1.], [-1., 1., 1.], [f32::NAN, 1., 1.]] {
         settings.inertia = Some(Inertia::new(moments, IDENTITY));
         assert_eq!(
             world.add_body(&shape, settings),
@@ -274,5 +282,56 @@ fn an_explicit_inertia_turns_with_its_principal_axes() -> Result<(), Error> {
             "{moments:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_marble_turns_with_its_own_inertia() -> Result<(), Error> {
+    let mut world = World::new();
+    let marble = world.add_sphere([0.; 3], 0.01, Motion::Dynamic)?;
+    let mass = world.mass(&marble)?;
+    let inertia = 0.4 * mass * 0.01 * 0.01;
+    world.add_angular_impulse(&marble, [2. * inertia, 0., 0.])?;
+    let speed = world.angular_velocity(&marble)[0];
+    assert!((speed - 2.).abs() < 1e-3, "{speed}");
+    Ok(())
+}
+
+#[test]
+fn a_mesh_moves_with_an_explicit_mass_and_inertia() -> Result<(), Error> {
+    let mut world = World::new();
+    let corners = [[-1., 0., -1.], [-1., 0., 1.], [1., 0., 1.], [1., 0., -1.]];
+    let mesh = Shape::mesh(&corners, &[[0, 1, 2], [0, 2, 3]])?;
+    let given = |motion| BodySettings {
+        mass: Some(1.),
+        inertia: Some(Inertia::new([1.; 3], IDENTITY)),
+        ..BodySettings::new([0.; 3], motion)
+    };
+    let full = given(Motion::Dynamic);
+    for partial in [
+        BodySettings { mass: None, ..full },
+        BodySettings {
+            inertia: None,
+            ..full
+        },
+    ] {
+        assert_eq!(world.add_body(&mesh, partial), Err(Error::InvalidMotion));
+    }
+
+    // Sheets that pass through each other, one of which carries a ball along.
+    world.add_body(&mesh, BodySettings::new([0.; 3], Motion::Static))?;
+    let lift = world.add_body(&mesh, given(Motion::Kinematic))?;
+    let ball = world.add_sphere([0., 0.25, 0.], 0.25, Motion::Dynamic)?;
+    world.move_kinematic(&lift, [0., 1., 0.], IDENTITY, 1.)?;
+    run(&mut world, 60)?;
+    let above = world.position(&ball)[1] - world.position(&lift)[1];
+    assert!((above - 0.25).abs() < 0.05, "{above}");
+
+    let sheet = world.add_body(&mesh, given(Motion::Dynamic))?;
+    world.step(0.5)?;
+    assert!(world.linear_velocity(&sheet)[1] < -4.);
+    let fluid = Fluid::default();
+    let buoyancy = world.apply_buoyancy(&sheet, [0.; 3], [0., 1., 0.], fluid, 0.1);
+    assert_eq!(buoyancy, Err(Error::InvalidShape));
     Ok(())
 }

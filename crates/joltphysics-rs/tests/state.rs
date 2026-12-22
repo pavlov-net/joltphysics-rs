@@ -138,6 +138,13 @@ fn members_of_a_group_collide_as_the_filter_allows() -> Result<(), Error> {
     assert!(touching((7, 0), (7, 2))?);
     assert!(touching((7, 0), (8, 1))?);
 
+    // A listed pair can change its mind, in either order.
+    filter.set_collides(1, 0, true)?;
+    assert!(touching((7, 0), (7, 1))?);
+    filter.set_collides(0, 1, false)?;
+    assert!(!touching((7, 0), (7, 1))?);
+    assert_eq!(filter.set_collides(0, 2, false), Err(Error::InvalidValue));
+
     assert!(GroupFilter::new(0, &[]).is_err());
     assert!(GroupFilter::new(2, &[(0, 2)]).is_err());
     let mut world = World::new();

@@ -69,6 +69,18 @@ jolt_adjust_source(PhysicsSystem
     [=[JPH_ASSERT(errors == EPhysicsUpdateError::None, "An error occurred during the physics update, see EPhysicsUpdateError for more information");]=]
     "")
 
+# Meshes, planes, height fields and soft bodies that move can meet each other. Let them pass
+# through, as they do without assertions.
+jolt_adjust_source(CollisionDispatch
+    [=[JPH_ASSERT(false, "Unsupported shape pair");]=]
+    "")
+
+# Jolt gives a body whose moments of inertia are near zero those of a sphere with a radius of one
+# meter. A marble has such moments, so keep all that have a finite inverse.
+jolt_adjust_source(MotionProperties
+    "!diagonal.IsNearZero()"
+    "diagonal.ReduceMin() >= FLT_MIN")
+
 # Each layer needs a root even when empty. Old and new trees can coexist,
 # and removals leave nodes until maintenance. Only the page table is eager.
 jolt_adjust_source(BroadPhaseQuadTree
