@@ -37,8 +37,8 @@ pub use contact::{
 };
 #[cfg(feature = "debug-renderer")]
 pub use debug::{
-    DebugConstraintColor, DebugDrawSettings, DebugFrame, DebugLine, DebugShapeColor, DebugText,
-    DebugTriangle,
+    DebugBody, DebugConstraintColor, DebugDrawSettings, DebugFrame, DebugLine, DebugShapeColor,
+    DebugText, DebugTriangle,
 };
 pub use filter::ShapePart;
 pub use groom::{
@@ -55,7 +55,8 @@ pub use path::{JointPath, PathPoint, PathRotation, PathSettings};
 pub use query::{PointHit, Query, RayHit, ShapeHit};
 pub use ragdoll::{JointPose, Ragdoll, RagdollId, RagdollPart, RagdollPose};
 pub use shape::{
-    CompoundPart, DEFAULT_CONVEX_RADIUS, HEIGHT_FIELD_HOLE, HeightFieldOptions, Shape, ShapeError,
+    CompoundPart, DEFAULT_CONVEX_RADIUS, HEIGHT_FIELD_HOLE, HeightFieldOptions, MAX_MESH_MATERIALS,
+    Shape, ShapeError,
 };
 pub use soft_body::{
     Bend, SoftBodyConstraints, SoftBodyMesh, SoftBodySettings, SoftBodyVertex, Tetrahedron,

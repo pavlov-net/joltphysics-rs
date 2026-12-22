@@ -12,6 +12,9 @@ use std::{
 /// Jolt's default rounding radius in meters.
 pub const DEFAULT_CONVEX_RADIUS: f32 = 0.05;
 
+/// How many different materials a mesh can hold.
+pub const MAX_MESH_MATERIALS: usize = 1 << 5;
+
 /// A missing vertex. All height field triangles touching it are omitted.
 pub const HEIGHT_FIELD_HOLE: f32 = f32::MAX;
 
@@ -87,9 +90,6 @@ impl<'a> CompoundPart<'a> {
         }
     }
 }
-
-/// The materials that a mesh can hold.
-const MAX_MESH_MATERIALS: usize = 1 << 5;
 
 /// A name whose address tells our materials from any others.
 static MATERIAL_NAME: &CStr = c"material";
@@ -654,7 +654,8 @@ impl Shape {
     }
 
     /// As with `mesh`, with a material for each triangle, which contacts report. The numbers are
-    /// your own, as in [`Self::with_material`]. A mesh can hold 32 different ones.
+    /// your own, as in [`Self::with_material`]. A mesh can hold [`MAX_MESH_MATERIALS`] different
+    /// ones.
     pub fn mesh_with_materials<P: Copy + Into<[f32; 3]>>(
         vertices: &[P],
         triangles: &[[u32; 3]],

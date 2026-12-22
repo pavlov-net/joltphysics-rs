@@ -87,6 +87,17 @@ impl World {
         &mut self,
         filter: impl Fn(ShapePart, ShapePart) -> bool + Send + Sync + 'static,
     ) {
+        self.update_shape_filter(filter);
+        self.shape_filter_changed();
+    }
+
+    /// As [`Self::set_shape_filter`], for a filter that decides the same as the last one about
+    /// bodies that were already there, such as one that knows about new bodies. Jolt can then keep
+    /// the contacts of pairs that have barely moved, instead of checking every pair again.
+    pub fn update_shape_filter(
+        &mut self,
+        filter: impl Fn(ShapePart, ShapePart) -> bool + Send + Sync + 'static,
+    ) {
         let state = Box::new(State {
             filter: Box::new(filter),
             panics: Arc::clone(&self.panics),
@@ -106,7 +117,6 @@ impl World {
                 _state: state,
             });
         }
-        self.shape_filter_changed();
     }
 
     /// Lets all parts collide again.
@@ -116,6 +126,7 @@ impl World {
         self.shape_filter = None;
         self.shape_filter_changed();
     }
+
     /// Contacts that Jolt kept could have come from another filter.
     fn shape_filter_changed(&mut self) {
         self.filter_version += 1;

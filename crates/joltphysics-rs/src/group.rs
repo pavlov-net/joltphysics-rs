@@ -1,27 +1,71 @@
 //! Finer control over which bodies collide than layers give.
 
-use crate::{BodyId, Error, World, sys::*};
-use std::{fmt, sync::Arc};
+use crate::{BodyId, Error, World, callbacks::release, sys, sys::*};
+use std::{
+    ffi::c_void,
+    fmt, ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-/// Decides which members of a group collide with each other, for up to 65,536 kinds of member.
+/// Decides which members of a group collide with each other. Clones are the same filter.
 /// Bodies in different groups always collide, if their layers do.
 #[derive(Clone)]
-pub struct GroupFilter(Arc<Table>);
+pub struct GroupFilter(Arc<Filter>);
 
-struct Table {
-    native: Owned<GroupFilterTable>,
-    members: u32,
+struct Filter {
+    native: Owned<sys::GroupFilter>,
+    pairs: Arc<Pairs>,
 }
 
-// SAFETY: The table is immutable after construction and uses atomic reference counts.
-unsafe impl Send for Table {}
+// SAFETY: The native filter is immutable after construction and uses atomic reference counts.
+unsafe impl Send for Filter {}
 // SAFETY: As above.
-unsafe impl Sync for Table {}
+unsafe impl Sync for Filter {}
+
+/// The native filter holds this too, until Jolt has released it.
+struct Pairs {
+    members: u32,
+    /// In order, each with the lower member first.
+    listed: Vec<(u32, u32)>,
+    /// Whether each of them collides.
+    collide: Vec<AtomicBool>,
+}
+
+impl Pairs {
+    fn find(&self, a: u32, b: u32) -> Option<&AtomicBool> {
+        let index = self.listed.binary_search(&(a.min(b), a.max(b)));
+        index.ok().map(|index| &self.collide[index])
+    }
+}
+
+/// The answers of Jolt's own `GroupFilterTable`, which has a bit for every pair.
+unsafe extern "C" fn can_collide(
+    data: *mut c_void,
+    first: *const sys::CollisionGroup,
+    second: *const sys::CollisionGroup,
+) -> bool {
+    // SAFETY: Jolt passes live groups, and the native filter keeps the pairs alive.
+    unsafe {
+        if CollisionGroup_GetGroupID(first) != CollisionGroup_GetGroupID(second) {
+            return true;
+        }
+        let filters = [first, second].map(|group| CollisionGroup_GetGroupFilter(group));
+        let [a, b] = [first, second].map(|group| CollisionGroup_GetSubGroupID(group));
+        if !ptr::eq(filters[0], filters[1]) || a == b {
+            return false;
+        }
+        let pair = (*data.cast::<Pairs>()).find(a, b);
+        pair.is_none_or(|collide| collide.load(Ordering::Relaxed))
+    }
+}
 
 impl fmt::Debug for GroupFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GroupFilter")
-            .field("members", &self.0.members)
+            .field("members", &self.0.pairs.members)
             .finish()
     }
 }
@@ -31,26 +75,51 @@ impl GroupFilter {
     /// two members of the same kind.
     pub fn new(members: u32, disabled: &[(u32, u32)]) -> Result<Self, Error> {
         let invalid = |&(a, b): &(u32, u32)| a == b || a.max(b) >= members;
-        if !(1..=1 << 16).contains(&members) || disabled.iter().any(invalid) {
+        if members == 0 || disabled.iter().any(invalid) {
             return Err(Error::InvalidValue);
         }
+        let mut listed: Vec<_> = disabled
+            .iter()
+            .map(|&(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        listed.sort_unstable();
+        listed.dedup();
+        let pairs = Arc::new(Pairs {
+            members,
+            collide: listed.iter().map(|_| AtomicBool::new(false)).collect(),
+            listed,
+        });
         crate::initialize();
-        // SAFETY: The members are inside the table, and nothing else refers to it yet.
+        // SAFETY: The callbacks only use the pairs, until Jolt releases the filter. Jolt copies the table.
         let native = unsafe {
-            let native = GroupFilterTable_new_u32(members);
-            for &(a, b) in disabled {
-                GroupFilterTable_DisableCollision(native.as_ptr(), a, b);
-            }
-            native
+            GroupFilter_from_callbacks(
+                Arc::into_raw(Arc::clone(&pairs)).cast_mut().cast(),
+                &GroupFilterCallbacks {
+                    CanCollide: can_collide,
+                    SaveBinaryState: None,
+                    RestoreBinaryState: None,
+                    Drop: Some(release::<Pairs>),
+                },
+            )
         };
-        Ok(Self(Arc::new(Table { native, members })))
+        Ok(Self(Arc::new(Filter { native, pairs })))
+    }
+
+    /// Lets a pair collide that [`Self::new`] listed, or keeps it apart again, such as when the
+    /// joint between them breaks. All bodies with this filter follow in their next step. Returns
+    /// [`Error::InvalidValue`] for a pair that wasn't listed.
+    pub fn set_collides(&self, first: u32, second: u32, collides: bool) -> Result<(), Error> {
+        let pair = self.0.pairs.find(first, second);
+        pair.ok_or(Error::InvalidValue)?
+            .store(collides, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 /// Makes a body part of a group.
 #[derive(Debug, Clone)]
 pub struct CollisionGroup {
-    /// Decides which members collide. Only members that share a filter are compared.
+    /// Decides which members collide. Bodies in the same group with different filters don't.
     pub filter: GroupFilter,
     /// Identifies the group. Must be less than 2<sup>31</sup>, because ragdolls use the rest.
     pub group: u32,
@@ -73,15 +142,15 @@ impl World {
         // SAFETY: `id` checked the body. Jolt copies the group and retains the filter.
         unsafe {
             let native = match group {
-                Some(group) => {
-                    if group.group >= RAGDOLL_GROUPS || group.member >= group.filter.0.members {
+                Some(CollisionGroup {
+                    filter: GroupFilter(filter),
+                    group,
+                    member,
+                }) => {
+                    if *group >= RAGDOLL_GROUPS || *member >= filter.pairs.members {
                         return Err(Error::InvalidValue);
                     }
-                    CollisionGroup_new_GroupFilter_u32_u32(
-                        GroupFilterTable_as_GroupFilter(group.filter.0.native.as_ptr()),
-                        group.group,
-                        group.member,
-                    )
+                    CollisionGroup_new_GroupFilter_u32_u32(filter.native.as_ptr(), *group, *member)
                 }
                 None => CollisionGroup_new(),
             };
