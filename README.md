@@ -1,8 +1,9 @@
 # Jolt Physics for Rust
 
 Rust bindings for [Jolt Physics 5.7.0](https://github.com/jrouwe/JoltPhysics/releases/tag/v5.7.0).
-The safe API covers rigid and soft bodies, collision queries, joints, virtual characters and CPU hair simulation.
-Vehicles, ragdolls and serialization are available through [`jolt::sys`](#raw-bindings).
+The safe API covers rigid and soft bodies, collision queries, joints with motors, vehicles, ragdolls, virtual characters,
+saved states and CPU hair simulation.
+Everything else, such as serialization and physics materials, is available through [`jolt::sys`](#raw-bindings).
 
 ## Installation
 
@@ -43,6 +44,8 @@ Call `world.remove(&ball)` to remove it.
 ## Examples
 
 - [Rigid bodies and cloth](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/bodies.rs)
+- [Cars](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/vehicle.rs)
+- [Ragdolls and motors](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/ragdoll.rs)
 - [Height fields, ray casts and shape sweeps](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/terrain.rs)
 - [Hair simulation](https://github.com/pavlov-net/joltphysics-rs/blob/main/crates/joltphysics-rs/examples/hair.rs)
 
@@ -80,6 +83,12 @@ contacts between bodies that have barely moved.
 Call `jolt::initialize()` before using `jolt::sys` directly. The safe API initializes Jolt automatically.
 
 Functions that transfer ownership return `jolt::sys::Owned`, which destroys the object when it is dropped.
-References, fields, array elements and upcasts are borrowed. Use the generated indexing functions for arrays of opaque C++ types.
+`Owned::upcast` turns it into an owner of a base class. References, fields, array elements and other casts are borrowed. Use the generated indexing functions for arrays of opaque C++ types.
+
+Vectors, quaternions and matrices are Rust arrays, so calls need no temporary C++ objects. A result comes back through a
+last parameter in functions that end in `_into`. `BodyID` and `SubShapeID` are plain `u32` values.
+Each plain struct, such as `BodyCreationSettings`, has a Rust copy with the same fields, named `BodyCreationSettingsData`.
+Fill it from `defaults` or `read`, then turn it into a C++ object with `create`, or change one with `_write`.
+
 Keep callback data alive until the callback is unregistered and all calls have returned.
 Never unwind across the C++ boundary.

@@ -1,5 +1,6 @@
 use super::*;
 use clang::TypeKind as T;
+use values::Use;
 
 impl<'tu> Generator<'tu> {
     pub(crate) fn containers(&mut self) {
@@ -143,7 +144,7 @@ impl<'tu> Generator<'tu> {
                     );
                     self.emit(
                         &format!("{name}_index_const"),
-                        &[c, size.clone()],
+                        &[c.clone(), size.clone()],
                         &inner.ptr(true),
                         "return &(*a0)[a1]",
                     );
@@ -153,6 +154,31 @@ impl<'tu> Generator<'tu> {
                         &Abi::void(),
                         "a0->clear()",
                     );
+                    if let Some(value) = self.value(item) {
+                        self.docs.insert(
+                            format!("{name}_read"),
+                            "Copies every element to the second argument.".into(),
+                        );
+                        self.emit(
+                            &format!("{name}_read"),
+                            &[c, value.abi.ptr(false)],
+                            &Abi::void(),
+                            "for (size_t i = 0; i < a0->size(); ++i) convert((*a0)[i], a1[i])",
+                        );
+                        if value.default {
+                            self.docs.insert(
+                                format!("{name}_write"),
+                                "Resizes the array to the last argument and sets every element."
+                                    .into(),
+                            );
+                            self.emit(
+                                &format!("{name}_write"),
+                                &[p.clone(), value.abi.ptr(true), size.clone()],
+                                &Abi::void(),
+                                "a0->resize(a2); for (size_t i = 0; i < a2; ++i) convert(a1[i], (*a0)[i])",
+                            );
+                        }
+                    }
                     if kind == "JPH::Array" {
                         if let Some(ctors) = self.constructors.get(&inner.rs).cloned() {
                             for (suffix, ctor) in ctors {
@@ -161,16 +187,13 @@ impl<'tu> Generator<'tu> {
                                 for field in ctor.get_arguments().unwrap() {
                                     let arg = format!("a{}", args.len());
                                     let t = field.get_type().unwrap();
-                                    let (abi, expr) = if t.get_canonical_type().get_display_name()
-                                        == "const JPH::Float3 &"
-                                    {
-                                        (
-                                            Abi::new("const float *", "*const [f32;3]"),
-                                            format!("JPH::Float3({arg}[0],{arg}[1],{arg}[2])"),
-                                        )
-                                    } else {
-                                        self.param(t, &arg).unwrap()
+                                    let usage = Use {
+                                        borrowed: true,
+                                        ..Use::default()
                                     };
+                                    let (abi, expr) = self
+                                        .plain_param(t, &arg, usage)
+                                        .unwrap_or_else(|| self.param(t, &arg).unwrap());
                                     args.push(abi);
                                     values.push(expr);
                                 }
@@ -202,7 +225,9 @@ impl<'tu> Generator<'tu> {
                     ) {
                         continue;
                     }
-                    let (param, pass) = self.param(item, "a1").unwrap();
+                    let (param, pass) = self
+                        .plain_param(item, "a1", Use::default())
+                        .unwrap_or_else(|| self.param(item, "a1").unwrap());
                     self.emit(
                         &format!("{name}_push"),
                         &[p.clone(), param],

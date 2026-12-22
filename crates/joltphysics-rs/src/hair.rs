@@ -2,9 +2,9 @@
 
 use crate::{
     Error, ObjectLayer, World,
-    math::nonnegative,
+    math::{nonnegative, read},
     sys::*,
-    world::{MOVING, native_position},
+    world::MOVING,
 };
 use std::{fmt, ptr};
 
@@ -35,10 +35,13 @@ impl fmt::Display for HairError {
 
 impl std::error::Error for HairError {}
 
+static IDENTITY: [f32; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
+
 /// A groom with fixed roots and one material. Positions use world space in meters.
 pub struct CpuHair {
     hair: Owned<Hair>,
-    identity: Owned<Mat44>,
     queue: Owned<Result_Ref_ComputeQueue>,
     shaders: Owned<HairShaders>,
     cpu: Owned<ComputeSystemCPU>,
@@ -151,8 +154,8 @@ impl CpuHair {
             );
             // GridSampler divides by the padded extent. Large translations can
             // round both padded limits back to the same coordinate.
-            let pad = HairSettings_mSimulationBoundsPadding_const(settings.as_ptr());
-            let padding = [Vec3_GetX(pad), Vec3_GetY(pad), Vec3_GetZ(pad)];
+            let padding =
+                read(|p| HairSettings_mSimulationBoundsPadding_into(settings.as_ptr(), p));
             for i in 0..3 {
                 let size = (max[i] + padding[i]) - (min[i] - padding[i]);
                 if !size.is_finite() || size <= 0.0 {
@@ -173,13 +176,16 @@ impl CpuHair {
                 }
             }
             HairSettings_InitComputeCPU(settings.as_ptr(), cpu.as_ptr());
-            let origin = native_position([0.; 3]).expect("finite origin");
-            let rotation = Quat_sIdentity();
-            let hair = Hair_new(settings.as_ptr(), origin.as_ptr(), rotation.as_ptr(), layer);
+            let (origin, rotation) = ([0.; 3], [0., 0., 0., 1.]);
+            let hair = Hair_new(
+                settings.as_ptr(),
+                &raw const origin,
+                &raw const rotation,
+                layer,
+            );
             Hair_Init(hair.as_ptr(), compute);
             Ok(Self {
                 hair,
-                identity: Mat44_sIdentity(),
                 queue,
                 shaders,
                 cpu,
@@ -227,7 +233,7 @@ impl CpuHair {
             Hair_Update(
                 self.hair.as_ptr(),
                 step as f32,
-                self.identity.as_ptr(),
+                &raw const IDENTITY,
                 ptr::null(),
                 world.as_raw(),
                 self.shaders.as_ptr(),

@@ -1,25 +1,32 @@
 use crate::{Position, Real, Rotation, Vector};
 
 #[cfg(jolt_double_precision)]
-pub(crate) use crate::sys::{
-    DVec3 as NativePosition, DVec3_GetX as position_x, DVec3_GetY as position_y,
-    DVec3_GetZ as position_z, DVec3_Set as set_position, DVec3_new_f64_f64_f64 as make_position,
-};
+pub(crate) use crate::sys::DVec3 as NativePosition;
 #[cfg(not(jolt_double_precision))]
-pub(crate) use crate::sys::{
-    Vec3 as NativePosition, Vec3_GetX as position_x, Vec3_GetY as position_y,
-    Vec3_GetZ as position_z, Vec3_Set as set_position, Vec3_new_f32_f32_f32 as make_position,
-};
+pub(crate) use crate::sys::Vec3 as NativePosition;
 
-/// Collects the components a native getter writes through its output pointer.
-pub(crate) fn read<T: Copy + Default, const N: usize>(get: impl FnOnce(*mut T)) -> [T; N] {
+/// Collects the value a native getter writes through its output pointer.
+pub(crate) fn read<T: Copy + Default, const N: usize>(get: impl FnOnce(*mut [T; N])) -> [T; N] {
     let mut value = [T::default(); N];
-    get(value.as_mut_ptr());
+    get(&raw mut value);
     value
 }
 
 pub(crate) fn nonnegative(value: f32) -> bool {
     value.is_finite() && value >= 0.
+}
+
+/// A mass or duration with a finite, positive inverse.
+pub(crate) fn invertible(value: f32) -> bool {
+    value > 0. && value.is_finite() && value.recip().is_finite()
+}
+
+/// Narrows a difference between positions.
+pub(crate) fn to_local(value: Real) -> f32 {
+    #[cfg(jolt_double_precision)]
+    return value as f32;
+    #[cfg(not(jolt_double_precision))]
+    value
 }
 
 pub(crate) fn to_position(value: [Real; 3]) -> Position {

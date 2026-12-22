@@ -1,19 +1,9 @@
 use crate::{
     BodyId, Error, Motion, Position, Real, Shape, Vector, World,
-    math::{read, to_position, to_vector},
+    joint::unit_axis,
+    math::{invertible, nonnegative, read, to_array, to_position, to_vector},
     sys::*,
-    world::{Sweep, check_material, checked_position, checked_rotation, checked_vector},
-};
-
-#[cfg(jolt_double_precision)]
-use crate::sys::{
-    BodyInterface_AddForce_BodyID_Vec3_DVec3_EActivation_components as force_at,
-    BodyInterface_AddImpulse_BodyID_Vec3_DVec3_components as impulse_at,
-};
-#[cfg(not(jolt_double_precision))]
-use crate::sys::{
-    BodyInterface_AddForce_BodyID_Vec3_Vec3_EActivation_components as force_at,
-    BodyInterface_AddImpulse_BodyID_Vec3_Vec3_components as impulse_at,
+    world::{Recheck, Sweep, check_material, checked_position, checked_rotation, checked_vector},
 };
 
 /// Whether an operation should wake a sleeping body.
@@ -50,6 +40,32 @@ impl From<MotionQuality> for EMotionQuality {
         match quality {
             MotionQuality::Discrete => Self::Discrete,
             MotionQuality::LinearCast => Self::LinearCast,
+        }
+    }
+}
+
+/// What a body floats in, for [`World::apply_buoyancy`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fluid {
+    /// Weight of the displaced fluid divided by the weight of the body, if it were submerged. One
+    /// floats in place, and more rises.
+    pub buoyancy: f32,
+    /// How strongly it slows movement down. About 0.5 for water.
+    pub linear_drag: f32,
+    /// How strongly it slows rotation down. About 0.01 for water.
+    pub angular_drag: f32,
+    /// Velocity of the fluid, in meters per second.
+    pub velocity: Vector,
+}
+
+impl Default for Fluid {
+    /// Water that the body floats on, without a current.
+    fn default() -> Self {
+        Self {
+            buoyancy: 1.2,
+            linear_drag: 0.5,
+            angular_drag: 0.01,
+            velocity: Vector::default(),
         }
     }
 }
@@ -153,7 +169,8 @@ impl World {
     }
 
     /// Changes a rigid body's motion without changing its collision layer.
-    /// A body created without motion properties must remain static.
+    /// A body created without motion properties must remain static. Vehicles and bodies with gears
+    /// must remain dynamic, and parts of ragdolls can't be static.
     pub fn set_motion(
         &mut self,
         body: &BodyId,
@@ -165,6 +182,14 @@ impl World {
         if motion != Motion::Static && !unsafe { Body_CanBeKinematicOrDynamic(b) } {
             return Err(Error::InvalidMotion);
         }
+        if motion != Motion::Dynamic
+            && (self.vehicle_of(body).is_some()
+                || self.joints.has_gears(body)
+                || (motion == Motion::Static && self.ragdoll_of(body).is_some()))
+        {
+            return Err(Error::InvalidMotion);
+        }
+        let b = self.exclusive_body(body);
         let sweep = Sweep {
             dynamic: motion == Motion::Dynamic,
             ..Self::sweep(b)
@@ -174,11 +199,12 @@ impl World {
             sweep.check()?;
             BodyInterface_SetMotionType(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 motion.into(),
                 activation.into(),
             );
         }
+        self.structure_changed();
         Ok(())
     }
 
@@ -206,7 +232,7 @@ impl World {
         // SAFETY: `moving_rigid` checked the body, which keeps its shape alive.
         unsafe {
             sweep.check()?;
-            BodyInterface_SetMotionQuality(self.bodies_mut(), body.as_raw(), quality.into());
+            BodyInterface_SetMotionQuality(self.bodies_mut(), body.bits(), quality.into());
         }
         Ok(())
     }
@@ -245,7 +271,7 @@ impl World {
             let delta = self.joints.shape_delta(body, old, shape.as_raw());
             BodyInterface_SetShape(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 shape.as_raw(),
                 update_mass,
                 activation.into(),
@@ -254,6 +280,7 @@ impl World {
                 self.joints.notify_shape_changed(body, delta);
             }
         }
+        self.contacts_changed();
         Ok(())
     }
 
@@ -275,7 +302,7 @@ impl World {
         // SAFETY: `id` panics unless the body is live in this world. The components outlive the
         // call.
         unsafe {
-            BodyInterface_SetPosition_components(
+            BodyInterface_SetPosition(
                 self.bodies_mut(),
                 self.id(body),
                 &raw const position,
@@ -295,7 +322,7 @@ impl World {
         // SAFETY: `id` panics unless the body is live in this world. The components outlive the
         // call.
         unsafe {
-            BodyInterface_SetRotation_components(
+            BodyInterface_SetRotation(
                 self.bodies_mut(),
                 self.id(body),
                 &raw const rotation,
@@ -318,7 +345,7 @@ impl World {
         // SAFETY: `id` panics unless the body is live in this world. The components outlive the
         // call.
         unsafe {
-            BodyInterface_SetPositionAndRotation_components(
+            BodyInterface_SetPositionAndRotation(
                 self.bodies(),
                 self.id(body),
                 &raw const position,
@@ -342,7 +369,7 @@ impl World {
         // SAFETY: `id` panics unless the body is live in this world. The components outlive the
         // call.
         unsafe {
-            BodyInterface_SetPositionAndRotationWhenChanged_components(
+            BodyInterface_SetPositionAndRotationWhenChanged(
                 self.bodies(),
                 self.id(body),
                 &raw const position,
@@ -363,16 +390,16 @@ impl World {
         seconds: f32,
     ) -> Result<(), Error> {
         self.moving_rigid(body)?;
-        if !seconds.is_finite() || seconds <= 0.0 || !seconds.recip().is_finite() {
+        if !invertible(seconds) {
             return Err(Error::InvalidTimeStep);
         }
         let position = checked_position(position)?;
         let rotation = checked_rotation(rotation)?;
         // SAFETY: `moving_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_MoveKinematic_components(
+            BodyInterface_MoveKinematic(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const position,
                 &raw const rotation,
                 seconds,
@@ -400,7 +427,7 @@ impl World {
         // SAFETY: `id` panics unless the body is live in this world. The components outlive the
         // call.
         unsafe {
-            BodyInterface_GetPointVelocity_components_into(
+            BodyInterface_GetPointVelocity_into(
                 self.bodies(),
                 self.id(body),
                 &raw const point,
@@ -421,11 +448,7 @@ impl World {
         let velocity = checked_vector(velocity)?;
         // SAFETY: `moving_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_SetLinearVelocity_components(
-                self.bodies_mut(),
-                body.as_raw(),
-                &raw const velocity,
-            );
+            BodyInterface_SetLinearVelocity(self.bodies_mut(), body.bits(), &raw const velocity);
         }
         Ok(())
     }
@@ -440,11 +463,7 @@ impl World {
         let velocity = checked_vector(velocity)?;
         // SAFETY: `moving_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_SetAngularVelocity_components(
-                self.bodies_mut(),
-                body.as_raw(),
-                &raw const velocity,
-            );
+            BodyInterface_SetAngularVelocity(self.bodies_mut(), body.bits(), &raw const velocity);
         }
         Ok(())
     }
@@ -461,9 +480,9 @@ impl World {
         let angular = checked_vector(angular)?;
         // SAFETY: `moving_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_SetLinearAndAngularVelocity_components(
+            BodyInterface_SetLinearAndAngularVelocity(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const linear,
                 &raw const angular,
             );
@@ -480,9 +499,9 @@ impl World {
         let force = checked_vector(force)?;
         // SAFETY: `exclusive_body` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_AddForce_BodyID_Vec3_EActivation_components(
+            BodyInterface_AddForce_BodyID_Vec3_EActivation(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const force,
                 EActivation::Activate,
             );
@@ -502,9 +521,9 @@ impl World {
         let point = checked_position(point)?;
         // SAFETY: `dynamic_rigid` checked the body. The components outlive the call.
         unsafe {
-            force_at(
+            BodyInterface_AddForce_BodyID_Vec3_RVec3_EActivation(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const force,
                 &raw const point,
                 EActivation::Activate,
@@ -519,9 +538,9 @@ impl World {
         let torque = checked_vector(torque)?;
         // SAFETY: `dynamic_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_AddTorque_components(
+            BodyInterface_AddTorque(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const torque,
                 EActivation::Activate,
             );
@@ -539,9 +558,9 @@ impl World {
         let impulse = checked_vector(impulse)?;
         // SAFETY: `dynamic_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_AddImpulse_BodyID_Vec3_components(
+            BodyInterface_AddImpulse_BodyID_Vec3(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const impulse,
             );
         }
@@ -560,9 +579,9 @@ impl World {
         let point = checked_position(point)?;
         // SAFETY: `dynamic_rigid` checked the body. The components outlive the call.
         unsafe {
-            impulse_at(
+            BodyInterface_AddImpulse_BodyID_Vec3_RVec3(
                 self.bodies_mut(),
-                body.as_raw(),
+                body.bits(),
                 &raw const impulse,
                 &raw const point,
             );
@@ -580,12 +599,107 @@ impl World {
         let impulse = checked_vector(impulse)?;
         // SAFETY: `dynamic_rigid` checked the body. The components outlive the call.
         unsafe {
-            BodyInterface_AddAngularImpulse_components(
-                self.bodies_mut(),
-                body.as_raw(),
-                &raw const impulse,
-            );
+            BodyInterface_AddAngularImpulse(self.bodies_mut(), body.bits(), &raw const impulse);
         }
+        Ok(())
+    }
+
+    /// Pushes a dynamic rigid body up as if it were partly under water, and slows it down. Call this
+    /// before every step for each body that touches the water. Returns false if this one doesn't.
+    ///
+    /// The surface is a plane through a point, with a normal of any nonzero length that points out of
+    /// the water. Fails for a body that can't move along any axis.
+    pub fn apply_buoyancy(
+        &mut self,
+        body: &BodyId,
+        surface: impl Into<[Real; 3]>,
+        normal: impl Into<[f32; 3]>,
+        fluid: Fluid,
+        seconds: f32,
+    ) -> Result<bool, Error> {
+        // Jolt divides by the inverse mass.
+        if !self.mass(body)?.is_finite() {
+            return Err(Error::InvalidMotion);
+        }
+        let surface = checked_position(surface)?;
+        let normal = unit_axis(normal)?;
+        let velocity = checked_vector(fluid.velocity)?;
+        if !nonnegative(seconds) {
+            return Err(Error::InvalidTimeStep);
+        }
+        if ![fluid.buoyancy, fluid.linear_drag, fluid.angular_drag]
+            .into_iter()
+            .all(nonnegative)
+        {
+            return Err(Error::InvalidValue);
+        }
+        let gravity = to_array(self.gravity());
+        // SAFETY: `mass` checked the body. The components outlive the call.
+        Ok(unsafe {
+            BodyInterface_ApplyBuoyancyImpulse(
+                self.bodies_mut(),
+                body.bits(),
+                &raw const surface,
+                &raw const normal,
+                fluid.buoyancy,
+                fluid.linear_drag,
+                fluid.angular_drag,
+                &raw const velocity,
+                &raw const gravity,
+                seconds,
+            )
+        })
+    }
+
+    fn motion_properties(&mut self, body: &BodyId) -> Result<*mut MotionProperties, Error> {
+        let b = self.exclusive_body(body);
+        // SAFETY: `b` borrows a live body, which has motion properties if it can move.
+        unsafe {
+            if !Body_CanBeKinematicOrDynamic(b) {
+                return Err(Error::InvalidMotion);
+            }
+            Ok(Body_GetMotionPropertiesUnchecked(b))
+        }
+    }
+
+    /// Sets the fractions of the linear and angular velocity that a kinematic or dynamic body loses
+    /// per second.
+    pub fn set_damping(&mut self, body: &BodyId, linear: f32, angular: f32) -> Result<(), Error> {
+        let motion = self.motion_properties(body)?;
+        if !nonnegative(linear) || !nonnegative(angular) {
+            return Err(Error::InvalidValue);
+        }
+        // SAFETY: The body is live and the world is borrowed exclusively.
+        unsafe {
+            MotionProperties_SetLinearDamping(motion, linear);
+            MotionProperties_SetAngularDamping(motion, angular);
+        }
+        Ok(())
+    }
+
+    /// The mass of a dynamic rigid body in kilograms. Infinite if it can't move along any axis.
+    pub fn mass(&mut self, body: &BodyId) -> Result<f32, Error> {
+        let b = self.rigid(body)?;
+        // SAFETY: `b` borrows a live body. A dynamic one has motion properties.
+        unsafe {
+            if !Body_IsDynamic(b) {
+                return Err(Error::InvalidMotion);
+            }
+            let motion = Body_GetMotionPropertiesUnchecked_const(b);
+            Ok(MotionProperties_GetInverseMass(motion).recip())
+        }
+    }
+
+    /// Changes the mass of a dynamic rigid body in kilograms, and its inertia by the same factor.
+    pub fn set_mass(&mut self, body: &BodyId, mass: f32) -> Result<(), Error> {
+        if !invertible(mass) {
+            return Err(Error::InvalidValue);
+        }
+        if !self.mass(body)?.is_finite() {
+            return Err(Error::InvalidMotion);
+        }
+        // SAFETY: The body is live and has a mass. The world is borrowed exclusively.
+        unsafe { MotionProperties_ScaleToMass(self.motion_properties(body)?, mass) }
         Ok(())
     }
 
@@ -604,8 +718,8 @@ impl World {
     /// Wakes several bodies in one call.
     pub fn activate_bodies(&mut self, bodies: &[BodyId]) {
         for chunk in bodies.chunks(i32::MAX as usize) {
-            let ids: Vec<u32> = chunk.iter().map(|body| self.bits(body)).collect();
-            // SAFETY: `bits` panics unless each body is live. As with BodyId::as_raw, a BodyID
+            let ids: Vec<u32> = chunk.iter().map(|body| self.id(body)).collect();
+            // SAFETY: `id` panics unless each body is live. The bridge asserts that a BodyID
             // holds just these 32 bits.
             unsafe {
                 BodyInterface_ActivateBodies(
@@ -629,6 +743,14 @@ impl World {
         unsafe { BodyInterface_IsSensor(self.bodies(), self.id(body)) }
     }
 
+    /// Call this after marking a body whose cached contacts no longer apply.
+    fn contacts_changed(&mut self) {
+        if self.recheck == Recheck::None {
+            self.recheck = Recheck::Marked;
+        }
+        self.structure_changed();
+    }
+
     /// Makes a rigid body a sensor, which reports contacts without responding to them, or solid
     /// again.
     pub fn set_sensor(&mut self, body: &BodyId, sensor: bool) -> Result<(), Error> {
@@ -645,10 +767,11 @@ impl World {
         unsafe {
             sweep.check()?;
             let interface = self.bodies_mut();
-            BodyInterface_SetIsSensor(interface, body.as_raw(), sensor);
+            BodyInterface_SetIsSensor(interface, body.bits(), sensor);
             // Sensors require overlap. The pair cache also remembers speculative hits and misses.
-            BodyInterface_InvalidateContactCache(interface, body.as_raw());
+            BodyInterface_InvalidateContactCache(interface, body.bits());
         }
+        self.contacts_changed();
         Ok(())
     }
 
@@ -699,7 +822,7 @@ impl World {
             return Err(Error::InvalidMotion);
         }
         // SAFETY: `exclusive_body` checked the body.
-        unsafe { BodyInterface_SetGravityFactor(self.bodies_mut(), body.as_raw(), factor) }
+        unsafe { BodyInterface_SetGravityFactor(self.bodies_mut(), body.bits(), factor) }
         Ok(())
     }
 

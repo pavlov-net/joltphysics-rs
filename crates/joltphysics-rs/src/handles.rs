@@ -50,6 +50,14 @@ impl<T> Store<T> {
         id
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|(_, entry)| entry)
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().map(|(_, entry)| entry)
+    }
+
     fn index(&self, id: &Handle) -> Option<usize> {
         // Only an exclusive borrow can move entries. Check identity for foreign or stale handles.
         let index = id.0.load(Ordering::Relaxed);

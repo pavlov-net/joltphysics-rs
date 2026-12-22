@@ -1,19 +1,18 @@
 use crate::{
-    Error, Position, Vector, World,
-    math::{
-        NativePosition, nonnegative, position_x, position_y, position_z, read, to_position,
-        to_vector,
-    },
+    Error, Position, Real, Vector, World,
+    math::{NativePosition, nonnegative, read, to_position, to_vector},
     sys,
-    world::{check_material, checked_vector},
+    world::{Recheck, check_material, checked_vector},
 };
 use std::{
     any::Any,
-    collections::HashSet,
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Controls whether Jolt accepts the candidate and checks more contacts for this pair.
@@ -188,18 +187,8 @@ impl ContactSettings<'_> {
         let angular = checked_vector(angular)?;
         // SAFETY: Jolt lends these settings to the callback exclusively.
         unsafe {
-            sys::Vec3_Set(
-                sys::ContactSettings_mRelativeLinearSurfaceVelocity(self.0),
-                linear[0],
-                linear[1],
-                linear[2],
-            );
-            sys::Vec3_Set(
-                sys::ContactSettings_mRelativeAngularSurfaceVelocity(self.0),
-                angular[0],
-                angular[1],
-                angular[2],
-            );
+            sys::ContactSettings_set_mRelativeLinearSurfaceVelocity(self.0, &raw const linear);
+            sys::ContactSettings_set_mRelativeAngularSurfaceVelocity(self.0, &raw const angular);
         }
         Ok(())
     }
@@ -231,16 +220,11 @@ pub trait ContactListener: Sync {
     fn removed(&self, _contact: RemovedContact) {}
 }
 
-unsafe fn vector(p: *const sys::Vec3) -> Vector {
-    // SAFETY: The caller supplies a live vector.
-    to_vector(unsafe { [sys::Vec3_GetX(p), sys::Vec3_GetY(p), sys::Vec3_GetZ(p)] })
-}
-
 type Panic = Box<dyn Any + Send>;
 
 struct Callbacks<'a> {
     listener: &'a dyn ContactListener,
-    rejected: Mutex<HashSet<u32>>,
+    rejected: AtomicBool,
     // Concurrent callbacks may panic before either thread sees the other's failure.
     panics: OnceLock<Mutex<Vec<Panic>>>,
 }
@@ -279,33 +263,27 @@ unsafe extern "C" fn validate(
     // SAFETY: Jolt passes live, locked bodies and a live result.
     let decision = unsafe {
         invoke(data, |state| {
-            let body1 = sys::BodyID_GetIndexAndSequenceNumber(sys::Body_GetID(a));
+            let body1 = sys::Body_GetID(a);
+            let hit = sys::CollideShapeResultData::read(hit);
             let decision = state.listener.validate(&ContactCandidate {
                 body1,
-                body2: sys::BodyID_GetIndexAndSequenceNumber(sys::Body_GetID(b)),
+                body2: sys::Body_GetID(b),
                 user_data1: sys::Body_GetUserData(a),
                 user_data2: sys::Body_GetUserData(b),
-                sub_shape1: sys::SubShapeID_GetValue(sys::CollideShapeResult_mSubShapeID1_const(
-                    hit,
-                )),
-                sub_shape2: sys::SubShapeID_GetValue(sys::CollideShapeResult_mSubShapeID2_const(
-                    hit,
-                )),
-                base_offset: to_position([
-                    position_x(offset),
-                    position_y(offset),
-                    position_z(offset),
-                ]),
-                point_on1: vector(sys::CollideShapeResult_mContactPointOn1_const(hit)),
-                point_on2: vector(sys::CollideShapeResult_mContactPointOn2_const(hit)),
-                penetration_axis: vector(sys::CollideShapeResult_mPenetrationAxis_const(hit)),
-                penetration_depth: sys::CollideShapeResult_mPenetrationDepth(hit),
+                sub_shape1: hit.mSubShapeID1,
+                sub_shape2: hit.mSubShapeID2,
+                // The bridge asserts that the components come first.
+                base_offset: to_position(offset.cast::<[Real; 3]>().read()),
+                point_on1: to_vector(hit.mContactPointOn1),
+                point_on2: to_vector(hit.mContactPointOn2),
+                penetration_axis: to_vector(hit.mPenetrationAxis),
+                penetration_depth: hit.mPenetrationDepth,
             });
             if matches!(
                 decision,
                 ContactValidation::RejectContact | ContactValidation::RejectPair
             ) {
-                state.rejected.lock().unwrap().insert(body1);
+                state.rejected.store(true, Ordering::Relaxed);
             }
             decision
         })
@@ -329,19 +307,16 @@ unsafe extern "C" fn manifold<const PERSISTED: bool>(
     // exclusively.
     unsafe {
         invoke(data, |state| {
+            let data = sys::ContactManifoldData::read(contact);
             let contact = Contact {
-                body1: sys::BodyID_GetIndexAndSequenceNumber(sys::Body_GetID(a)),
-                body2: sys::BodyID_GetIndexAndSequenceNumber(sys::Body_GetID(b)),
+                body1: sys::Body_GetID(a),
+                body2: sys::Body_GetID(b),
                 user_data1: sys::Body_GetUserData(a),
                 user_data2: sys::Body_GetUserData(b),
-                sub_shape1: sys::SubShapeID_GetValue(sys::ContactManifold_mSubShapeID1_const(
-                    contact,
-                )),
-                sub_shape2: sys::SubShapeID_GetValue(sys::ContactManifold_mSubShapeID2_const(
-                    contact,
-                )),
-                normal: vector(sys::ContactManifold_mWorldSpaceNormal_const(contact)),
-                penetration_depth: sys::ContactManifold_mPenetrationDepth(contact),
+                sub_shape1: data.mSubShapeID1,
+                sub_shape2: data.mSubShapeID2,
+                normal: to_vector(data.mWorldSpaceNormal),
+                penetration_depth: data.mPenetrationDepth,
                 manifold: &*contact,
             };
             let mut settings = ContactSettings(&mut *settings);
@@ -359,10 +334,10 @@ unsafe extern "C" fn removed(data: *mut c_void, pair: *const sys::SubShapeIDPair
     unsafe {
         invoke(data, |state| {
             state.listener.removed(RemovedContact {
-                body1: sys::BodyID_GetIndexAndSequenceNumber(sys::SubShapeIDPair_GetBody1ID(pair)),
-                body2: sys::BodyID_GetIndexAndSequenceNumber(sys::SubShapeIDPair_GetBody2ID(pair)),
-                sub_shape1: sys::SubShapeID_GetValue(sys::SubShapeIDPair_GetSubShapeID1(pair)),
-                sub_shape2: sys::SubShapeID_GetValue(sys::SubShapeIDPair_GetSubShapeID2(pair)),
+                body1: sys::SubShapeIDPair_GetBody1ID(pair),
+                body2: sys::SubShapeIDPair_GetBody2ID(pair),
+                sub_shape1: sys::SubShapeIDPair_GetSubShapeID1(pair),
+                sub_shape2: sys::SubShapeIDPair_GetSubShapeID2(pair),
             });
         });
     }
@@ -371,7 +346,6 @@ unsafe extern "C" fn removed(data: *mut c_void, pair: *const sys::SubShapeIDPair
 struct Installed {
     system: *mut sys::PhysicsSystem,
     previous: *mut sys::ContactListener,
-    use_pair_cache: bool,
     _current: sys::Owned<sys::ContactListener>,
 }
 
@@ -381,10 +355,6 @@ impl Drop for Installed {
         // step ends.
         unsafe {
             sys::PhysicsSystem_SetContactListener(self.system, self.previous);
-            sys::PhysicsSettings_set_mUseBodyPairContactCache(
-                sys::PhysicsSystem_GetPhysicsSettings(self.system).cast_mut(),
-                self.use_pair_cache,
-            );
         }
     }
 }
@@ -401,7 +371,7 @@ impl World {
     ) -> Result<(), Error> {
         let callbacks = Callbacks {
             listener,
-            rejected: Mutex::default(),
+            rejected: AtomicBool::new(false),
             panics: OnceLock::new(),
         };
         let validates = listener.validates();
@@ -419,29 +389,24 @@ impl World {
             );
             let system = self.as_raw();
             let previous = sys::PhysicsSystem_GetContactListener(system);
-            // A cached pair bypasses validation. The separate manifold cache still
-            // tracks added, persisted and removed contacts. We own the system exclusively.
-            let settings = sys::PhysicsSystem_GetPhysicsSettings(system).cast_mut();
-            let use_pair_cache = sys::PhysicsSettings_mUseBodyPairContactCache(settings);
-            if validates {
-                sys::PhysicsSettings_set_mUseBodyPairContactCache(settings, false);
-            }
             sys::PhysicsSystem_SetContactListener(system, current.as_ptr());
             Installed {
                 system,
                 previous,
-                use_pair_cache,
                 _current: current,
             }
         };
+        // A cached pair bypasses validation. The separate manifold cache still tracks added,
+        // persisted and removed contacts.
+        if validates {
+            self.recheck = Recheck::All;
+        }
         let result = self.step_with_substeps(seconds, steps);
         drop(installed);
-        // Jolt writes even rejected pairs to the next cache. Invalidate one
-        // endpoint so a subsequent step without a listener checks them again.
-        for bits in callbacks.rejected.into_inner().unwrap() {
-            let body = self.body_id_from_bits(bits).expect("live contact body");
-            // SAFETY: `body_id_from_bits` returned a live body.
-            unsafe { sys::BodyInterface_InvalidateContactCache(self.bodies_mut(), body.as_raw()) }
+        // Jolt writes even rejected pairs to the next cache, so a step without a listener would
+        // skip them.
+        if callbacks.rejected.into_inner() {
+            self.recheck = Recheck::All;
         }
         if let Some(panics) = callbacks.panics.into_inner() {
             let mut payloads = panics

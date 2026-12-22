@@ -7,16 +7,23 @@ mod character;
 mod contact;
 #[cfg(feature = "debug-renderer")]
 mod debug;
+mod group;
 mod hair;
 mod handles;
 mod joint;
 mod math;
+mod motor;
+mod path;
 mod query;
+mod ragdoll;
+mod settings;
 mod shape;
 mod soft_body;
+mod state;
+mod vehicle;
 mod world;
 
-pub use body::{Activation, MotionQuality};
+pub use body::{Activation, Fluid, MotionQuality};
 pub use character::{CharacterId, CharacterSettings, GroundState};
 pub use contact::{
     Contact, ContactCandidate, ContactListener, ContactSettings, ContactValidation, RemovedContact,
@@ -26,18 +33,27 @@ pub use debug::{
     DebugConstraintColor, DebugDrawSettings, DebugFrame, DebugLine, DebugShapeColor, DebugText,
     DebugTriangle,
 };
+pub use group::{CollisionGroup, GroupFilter};
 pub use hair::{CpuHair, HairError};
-pub use joint::{Joint, JointId};
+pub use joint::{Joint, JointId, JointLimits, SwingShape};
 pub use joltphysics_sys as sys;
+pub use motor::{JointAxis, JointImpulse, JointTarget, Motor, MotorMode, Spring};
+pub use path::{JointPath, PathPoint, PathRotation, PathSettings};
 pub use query::{PointHit, Query, RayHit, ShapeHit};
+pub use ragdoll::{JointPose, Ragdoll, RagdollId, RagdollPart, RagdollPose};
 pub use shape::{
     CompoundPart, DEFAULT_CONVEX_RADIUS, HEIGHT_FIELD_HOLE, HeightFieldOptions, Shape, ShapeError,
 };
 pub use soft_body::{
     Bend, SoftBodyConstraints, SoftBodyMesh, SoftBodySettings, SoftBodyVertex, Tetrahedron,
 };
+pub use state::WorldState;
 pub use sys::SoftBodyVertexView;
-pub use world::{BodyId, BodySettings, Error, Motion, World, WorldSettings};
+pub use vehicle::{
+    AntiRollBar, Differential, Drive, Engine, Lean, Track, Transmission, VehicleId,
+    VehicleSettings, Wheel, WheelCollision, WheelContact, WheelState,
+};
+pub use world::{BodyId, BodySettings, DegreesOfFreedom, Error, Motion, World, WorldSettings};
 
 /// The native object layer. The `object-layer-u32` feature widens it for the entire
 /// dependency graph.

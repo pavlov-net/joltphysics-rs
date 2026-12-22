@@ -1,13 +1,17 @@
 //! Mechanical constraints between rigid bodies.
 
 use crate::{
-    BodyId, Error, Position, Real, Vector, World,
+    BodyId, Error, Motion, Position, Real, Vector, World,
     handles::{Handle, Store},
-    math::{NativePosition, set_position, to_position, to_vector},
+    math::{read, to_position, to_vector},
     sys::*,
     world::checked_position,
 };
-use std::{collections::HashMap, f32::consts::PI, ptr::NonNull};
+use std::{
+    collections::HashMap,
+    f32::consts::PI,
+    ptr::{self, NonNull},
+};
 
 /// Anchors and axes are in world space. Distances use meters and angles use radians.
 /// The initial relative orientation defines zero rotation.
@@ -61,6 +65,131 @@ pub enum Joint {
         /// Largest angle between the axes, from zero through π.
         half_angle: f32,
     },
+    /// Hold a limb by its anchor, limiting how far it swings and twists. Ragdolls use this for
+    /// shoulders and hips.
+    SwingTwist {
+        /// World-space point shared by both bodies.
+        anchor: Position,
+        /// World-space axis along the limb, of any nonzero length.
+        twist_axis: Vector,
+        /// World-space axis of the swing measured by `plane_half_angle`, across the limb.
+        plane_axis: Vector,
+        /// Largest swing around the axis perpendicular to the other two, from zero through π.
+        normal_half_angle: f32,
+        /// Largest swing around `plane_axis`, from zero through π.
+        plane_half_angle: f32,
+        /// Range of the twist, between -π and π.
+        twist: JointLimits,
+        /// How the two swings combine.
+        swing: SwingShape,
+    },
+    /// Limit, free or fix each axis separately.
+    SixDof {
+        /// World-space point shared by both bodies.
+        anchor: Position,
+        /// World-space X axis of the joint, of any nonzero length.
+        x_axis: Vector,
+        /// World-space Y axis of the joint, across the X axis.
+        y_axis: Vector,
+        /// Meters along X, Y and Z, then radians between -π and π around them.
+        limits: [JointLimits; 6],
+        /// How rotations around Y and Z combine. A cone needs symmetric limits for both.
+        swing: SwingShape,
+    },
+    /// Hang two bodies from a rope that runs over two fixed points.
+    Pulley {
+        /// World-space attachment point on the first body.
+        first: Position,
+        /// World-space attachment point on the second body.
+        second: Position,
+        /// World-space point above the first body.
+        first_pulley: Position,
+        /// World-space point above the second body.
+        second_pulley: Position,
+        /// How many times the second side of the rope counts, as in a block and tackle.
+        ratio: f32,
+        /// Range of the first length plus `ratio` times the second. None makes the initial length
+        /// the maximum.
+        length: Option<JointLimits>,
+    },
+    /// Make two bodies turn together. Also connect each to its axle with a hinge, and pass both
+    /// hinges to [`World::link_gears`] to stop the gears from drifting. Both bodies must stay
+    /// dynamic.
+    Gear {
+        /// World-space axis of the first gear, of any nonzero length.
+        first_axis: Vector,
+        /// World-space axis of the second gear, of any nonzero length.
+        second_axis: Vector,
+        /// Turns of the first gear for each turn of the second, in the opposite direction.
+        /// Equals the teeth of the second divided by the teeth of the first.
+        ratio: f32,
+    },
+    /// Make the first body turn as the second slides. Also connect them to their frame with a hinge
+    /// and a slider, and pass both to [`World::link_gears`] to stop the gears from drifting. Both
+    /// bodies must stay dynamic.
+    RackAndPinion {
+        /// World-space axis of the pinion, of any nonzero length.
+        pinion_axis: Vector,
+        /// World-space direction in which the rack slides, of any nonzero length.
+        rack_axis: Vector,
+        /// Radians that the pinion turns for each meter the rack moves.
+        ratio: f32,
+    },
+}
+
+/// A range of movement for a joint, in meters or radians.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointLimits {
+    /// Lowest value.
+    pub min: f32,
+    /// Highest value.
+    pub max: f32,
+}
+
+impl JointLimits {
+    /// Any movement.
+    pub const FREE: Self = Self::new(-f32::MAX, f32::MAX);
+    /// No movement.
+    pub const FIXED: Self = Self::new(0., 0.);
+
+    /// Creates limits from the lowest and highest values.
+    pub const fn new(min: f32, max: f32) -> Self {
+        Self { min, max }
+    }
+
+    /// Both limits are inside the range and in order.
+    pub(crate) fn within(self, min: f32, max: f32) -> bool {
+        min <= self.min && self.min <= self.max && self.max <= max
+    }
+
+    /// A joint with six degrees of freedom only fixes an axis at zero.
+    pub(crate) fn valid_axis(self, axis: usize) -> bool {
+        let end = if axis < 3 || self == Self::FREE {
+            f32::MAX
+        } else {
+            PI
+        };
+        self.within(-end, end) && (self.min < self.max || self == Self::FIXED)
+    }
+}
+
+/// How a joint combines the limits of its two swing axes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SwingShape {
+    /// Swing within an elliptical cone.
+    #[default]
+    Cone,
+    /// Limit each axis separately. This stays stable for large swings.
+    Pyramid,
+}
+
+impl From<SwingShape> for ESwingType {
+    fn from(shape: SwingShape) -> Self {
+        match shape {
+            SwingShape::Cone => Self::Cone,
+            SwingShape::Pyramid => Self::Pyramid,
+        }
+    }
 }
 
 impl Joint {
@@ -119,157 +248,336 @@ impl Joint {
         }
     }
 
-    unsafe fn create(
-        self,
-        bodies: *mut BodyInterface,
-        first: *const BodyID,
-        second: *const BodyID,
-    ) -> Result<NonNull<TwoBodyConstraint>, Error> {
-        // SAFETY: The caller supplies a live interface and body IDs. Jolt copies the settings.
-        unsafe {
-            let create = |settings| {
-                NonNull::new(BodyInterface_CreateConstraint(
-                    bodies, settings, first, second,
-                ))
-                .expect("Jolt constraint constructor returned null")
-            };
-            Ok(match self {
-                Joint::Fixed => {
-                    let s = FixedConstraintSettings_new();
-                    FixedConstraintSettings_set_mAutoDetectPoint(s.as_ptr(), true);
-                    create(FixedConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-                Joint::Point { anchor } => {
-                    let s = PointConstraintSettings_new();
-                    for end in [
-                        PointConstraintSettings_mPoint1(s.as_ptr()),
-                        PointConstraintSettings_mPoint2(s.as_ptr()),
-                    ] {
-                        point(end, anchor)?;
-                    }
-                    create(PointConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-                Joint::Distance {
-                    first,
-                    second,
-                    min,
-                    max,
-                } => {
-                    if !max.is_finite() || !(0.0..=max).contains(&min) {
-                        return Err(Error::InvalidValue);
-                    }
-                    let s = DistanceConstraintSettings_new();
-                    point(DistanceConstraintSettings_mPoint1(s.as_ptr()), first)?;
-                    point(DistanceConstraintSettings_mPoint2(s.as_ptr()), second)?;
-                    DistanceConstraintSettings_set_mMinDistance(s.as_ptr(), min);
-                    DistanceConstraintSettings_set_mMaxDistance(s.as_ptr(), max);
-                    create(DistanceConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-                Joint::Hinge {
-                    anchor,
-                    axis,
-                    min_angle,
-                    max_angle,
-                } => {
-                    if !(-PI..=0.).contains(&min_angle)
-                        || !(0.0..=PI).contains(&max_angle)
-                        || min_angle == max_angle
-                    {
-                        return Err(Error::InvalidValue);
-                    }
-                    let axis = unit_axis(axis)?;
-                    let normal = Vec3_GetNormalizedPerpendicular(axis.as_ptr());
-                    let s = HingeConstraintSettings_new();
-                    for end in [
-                        HingeConstraintSettings_mPoint1(s.as_ptr()),
-                        HingeConstraintSettings_mPoint2(s.as_ptr()),
-                    ] {
-                        point(end, anchor)?;
-                    }
-                    for (end, value) in [
-                        (HingeConstraintSettings_mHingeAxis1(s.as_ptr()), &axis),
-                        (HingeConstraintSettings_mHingeAxis2(s.as_ptr()), &axis),
-                        (HingeConstraintSettings_mNormalAxis1(s.as_ptr()), &normal),
-                        (HingeConstraintSettings_mNormalAxis2(s.as_ptr()), &normal),
-                    ] {
-                        Vec3_assign(end, value.as_ptr());
-                    }
-                    HingeConstraintSettings_set_mLimitsMin(s.as_ptr(), min_angle);
-                    HingeConstraintSettings_set_mLimitsMax(s.as_ptr(), max_angle);
-                    create(HingeConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-                Joint::Slider { axis, min, max } => {
-                    if !(-f32::MAX..=0.).contains(&min)
-                        || !(0.0..=f32::MAX).contains(&max)
-                        || min == max
-                    {
-                        return Err(Error::InvalidValue);
-                    }
-                    let axis = unit_axis(axis)?;
-                    let s = SliderConstraintSettings_new();
-                    SliderConstraintSettings_set_mAutoDetectPoint(s.as_ptr(), true);
-                    SliderConstraintSettings_SetSliderAxis(s.as_ptr(), axis.as_ptr());
-                    SliderConstraintSettings_set_mLimitsMin(s.as_ptr(), min);
-                    SliderConstraintSettings_set_mLimitsMax(s.as_ptr(), max);
-                    create(SliderConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-                Joint::Cone {
-                    anchor,
-                    axis,
-                    half_angle,
-                } => {
-                    if !(0.0..=PI).contains(&half_angle) {
-                        return Err(Error::InvalidValue);
-                    }
-                    let axis = unit_axis(axis)?;
-                    let s = ConeConstraintSettings_new();
-                    for end in [
-                        ConeConstraintSettings_mPoint1(s.as_ptr()),
-                        ConeConstraintSettings_mPoint2(s.as_ptr()),
-                    ] {
-                        point(end, anchor)?;
-                    }
-                    for end in [
-                        ConeConstraintSettings_mTwistAxis1(s.as_ptr()),
-                        ConeConstraintSettings_mTwistAxis2(s.as_ptr()),
-                    ] {
-                        Vec3_assign(end, axis.as_ptr());
-                    }
-                    ConeConstraintSettings_set_mHalfConeAngle(s.as_ptr(), half_angle);
-                    create(ConeConstraintSettings_as_TwoBodyConstraintSettings(
-                        s.as_ptr(),
-                    ))
-                }
-            })
+    /// Creates a [`Joint::SwingTwist`]. The half angles limit the swings around the normal and
+    /// plane axes.
+    pub fn swing_twist(
+        anchor: impl Into<[Real; 3]>,
+        twist_axis: impl Into<[f32; 3]>,
+        plane_axis: impl Into<[f32; 3]>,
+        [normal_half_angle, plane_half_angle]: [f32; 2],
+        twist: JointLimits,
+    ) -> Self {
+        Self::SwingTwist {
+            anchor: to_position(anchor.into()),
+            twist_axis: to_vector(twist_axis.into()),
+            plane_axis: to_vector(plane_axis.into()),
+            normal_half_angle,
+            plane_half_angle,
+            twist,
+            swing: SwingShape::Cone,
         }
+    }
+
+    /// Creates a [`Joint::SixDof`] with pyramid swing limits.
+    pub fn six_dof(
+        anchor: impl Into<[Real; 3]>,
+        x_axis: impl Into<[f32; 3]>,
+        y_axis: impl Into<[f32; 3]>,
+        limits: [JointLimits; 6],
+    ) -> Self {
+        Self::SixDof {
+            anchor: to_position(anchor.into()),
+            x_axis: to_vector(x_axis.into()),
+            y_axis: to_vector(y_axis.into()),
+            limits,
+            swing: SwingShape::Pyramid,
+        }
+    }
+
+    /// Creates a [`Joint::Pulley`] whose rope keeps its initial length.
+    pub fn pulley(
+        first: impl Into<[Real; 3]>,
+        second: impl Into<[Real; 3]>,
+        first_pulley: impl Into<[Real; 3]>,
+        second_pulley: impl Into<[Real; 3]>,
+        ratio: f32,
+    ) -> Self {
+        Self::Pulley {
+            first: to_position(first.into()),
+            second: to_position(second.into()),
+            first_pulley: to_position(first_pulley.into()),
+            second_pulley: to_position(second_pulley.into()),
+            ratio,
+            length: None,
+        }
+    }
+
+    /// Creates a [`Joint::Gear`].
+    pub fn gear(
+        first_axis: impl Into<[f32; 3]>,
+        second_axis: impl Into<[f32; 3]>,
+        ratio: f32,
+    ) -> Self {
+        Self::Gear {
+            first_axis: to_vector(first_axis.into()),
+            second_axis: to_vector(second_axis.into()),
+            ratio,
+        }
+    }
+
+    /// Creates a [`Joint::RackAndPinion`].
+    pub fn rack_and_pinion(
+        pinion_axis: impl Into<[f32; 3]>,
+        rack_axis: impl Into<[f32; 3]>,
+        ratio: f32,
+    ) -> Self {
+        Self::RackAndPinion {
+            pinion_axis: to_vector(pinion_axis.into()),
+            rack_axis: to_vector(rack_axis.into()),
+            ratio,
+        }
+    }
+
+    /// The caller must have registered Jolt's allocator.
+    pub(crate) unsafe fn settings(self) -> Result<Owned<TwoBodyConstraintSettings>, Error> {
+        // Creates native settings with these fields and Jolt's defaults for the others.
+        macro_rules! native {
+            ($data:ident { $($field:ident: $value:expr,)* }) => {{
+                // SAFETY: The caller registered Jolt's allocator.
+                let data = $data { $($field: $value,)* ..unsafe { $data::defaults() } };
+                // SAFETY: As above.
+                unsafe { data.create() }.upcast()
+            }};
+        }
+        Ok(match self {
+            Joint::Fixed => native!(FixedConstraintSettingsData {
+                mAutoDetectPoint: true,
+            }),
+            Joint::Point { anchor } => {
+                let anchor = checked_position(anchor)?;
+                native!(PointConstraintSettingsData {
+                    mPoint1: anchor,
+                    mPoint2: anchor,
+                })
+            }
+            Joint::Distance {
+                first,
+                second,
+                min,
+                max,
+            } => {
+                if !JointLimits::new(min, max).within(0., f32::MAX) {
+                    return Err(Error::InvalidValue);
+                }
+                native!(DistanceConstraintSettingsData {
+                    mPoint1: checked_position(first)?,
+                    mPoint2: checked_position(second)?,
+                    mMinDistance: min,
+                    mMaxDistance: max,
+                })
+            }
+            Joint::Hinge {
+                anchor,
+                axis,
+                min_angle,
+                max_angle,
+            } => {
+                if !spans_zero(min_angle, max_angle, PI) {
+                    return Err(Error::InvalidValue);
+                }
+                let anchor = checked_position(anchor)?;
+                let axis = unit_axis(axis)?;
+                let normal = perpendicular(axis);
+                native!(HingeConstraintSettingsData {
+                    mPoint1: anchor,
+                    mPoint2: anchor,
+                    mHingeAxis1: axis,
+                    mHingeAxis2: axis,
+                    mNormalAxis1: normal,
+                    mNormalAxis2: normal,
+                    mLimitsMin: min_angle,
+                    mLimitsMax: max_angle,
+                })
+            }
+            Joint::Slider { axis, min, max } => {
+                if !spans_zero(min, max, f32::MAX) {
+                    return Err(Error::InvalidValue);
+                }
+                let axis = unit_axis(axis)?;
+                let normal = perpendicular(axis);
+                native!(SliderConstraintSettingsData {
+                    mAutoDetectPoint: true,
+                    mSliderAxis1: axis,
+                    mSliderAxis2: axis,
+                    mNormalAxis1: normal,
+                    mNormalAxis2: normal,
+                    mLimitsMin: min,
+                    mLimitsMax: max,
+                })
+            }
+            Joint::Cone {
+                anchor,
+                axis,
+                half_angle,
+            } => {
+                if !(0.0..=PI).contains(&half_angle) {
+                    return Err(Error::InvalidValue);
+                }
+                let anchor = checked_position(anchor)?;
+                let axis = unit_axis(axis)?;
+                native!(ConeConstraintSettingsData {
+                    mPoint1: anchor,
+                    mPoint2: anchor,
+                    mTwistAxis1: axis,
+                    mTwistAxis2: axis,
+                    mHalfConeAngle: half_angle,
+                })
+            }
+            Joint::SwingTwist {
+                anchor,
+                twist_axis,
+                plane_axis,
+                normal_half_angle,
+                plane_half_angle,
+                twist,
+                swing,
+            } => {
+                if ![normal_half_angle, plane_half_angle]
+                    .iter()
+                    .all(|angle| (0.0..=PI).contains(angle))
+                    || !twist.within(-PI, PI)
+                {
+                    return Err(Error::InvalidValue);
+                }
+                let anchor = checked_position(anchor)?;
+                let (twist_axis, plane_axis) = unit_axes(twist_axis, plane_axis)?;
+                native!(SwingTwistConstraintSettingsData {
+                    mPosition1: anchor,
+                    mPosition2: anchor,
+                    mTwistAxis1: twist_axis,
+                    mTwistAxis2: twist_axis,
+                    mPlaneAxis1: plane_axis,
+                    mPlaneAxis2: plane_axis,
+                    mSwingType: swing.into(),
+                    mNormalHalfConeAngle: normal_half_angle,
+                    mPlaneHalfConeAngle: plane_half_angle,
+                    mTwistMinAngle: twist.min,
+                    mTwistMaxAngle: twist.max,
+                })
+            }
+            Joint::SixDof {
+                anchor,
+                x_axis,
+                y_axis,
+                limits,
+                swing,
+            } => {
+                if !limits.iter().enumerate().all(|(i, l)| l.valid_axis(i))
+                    || (swing == SwingShape::Cone && limits[4..].iter().any(|l| l.min != -l.max))
+                {
+                    return Err(Error::InvalidValue);
+                }
+                let anchor = checked_position(anchor)?;
+                let (x_axis, y_axis) = unit_axes(x_axis, y_axis)?;
+                native!(SixDOFConstraintSettingsData {
+                    mPosition1: anchor,
+                    mPosition2: anchor,
+                    mAxisX1: x_axis,
+                    mAxisX2: x_axis,
+                    mAxisY1: y_axis,
+                    mAxisY2: y_axis,
+                    mSwingType: swing.into(),
+                    mLimitMin: limits.map(|l| l.min),
+                    mLimitMax: limits.map(|l| l.max),
+                })
+            }
+            Joint::Pulley {
+                first,
+                second,
+                first_pulley,
+                second_pulley,
+                ratio,
+                length,
+            } => {
+                if !(ratio > 0. && ratio.is_finite())
+                    || length.is_some_and(|l| !l.within(0., f32::MAX))
+                {
+                    return Err(Error::InvalidValue);
+                }
+                // Jolt replaces a negative length with the current one.
+                let length = length.unwrap_or(JointLimits::new(0., -1.));
+                native!(PulleyConstraintSettingsData {
+                    mBodyPoint1: checked_position(first)?,
+                    mBodyPoint2: checked_position(second)?,
+                    mFixedPoint1: checked_position(first_pulley)?,
+                    mFixedPoint2: checked_position(second_pulley)?,
+                    mRatio: ratio,
+                    mMinLength: length.min,
+                    mMaxLength: length.max,
+                })
+            }
+            Joint::Gear {
+                first_axis,
+                second_axis,
+                ratio,
+            } => {
+                check_ratio(ratio)?;
+                native!(GearConstraintSettingsData {
+                    mHingeAxis1: unit_axis(first_axis)?,
+                    mHingeAxis2: unit_axis(second_axis)?,
+                    mRatio: ratio,
+                })
+            }
+            Joint::RackAndPinion {
+                pinion_axis,
+                rack_axis,
+                ratio,
+            } => {
+                check_ratio(ratio)?;
+                native!(RackAndPinionConstraintSettingsData {
+                    mHingeAxis: unit_axis(pinion_axis)?,
+                    mSliderAxis: unit_axis(rack_axis)?,
+                    mRatio: ratio,
+                })
+            }
+        })
     }
 }
 
-unsafe fn point(dest: *mut NativePosition, value: impl Into<[Real; 3]>) -> Result<(), Error> {
-    let [x, y, z] = checked_position(value)?;
-    // SAFETY: The caller supplies a live, writable position.
-    unsafe { set_position(dest, x, y, z) };
-    Ok(())
+fn check_ratio(ratio: f32) -> Result<(), Error> {
+    if ratio.is_finite() && ratio != 0. {
+        Ok(())
+    } else {
+        Err(Error::InvalidValue)
+    }
 }
 
-fn unit_axis(value: impl Into<[f32; 3]>) -> Result<Owned<Vec3>, Error> {
-    // Squaring a finite f32 axis in single precision can overflow or underflow.
-    let v = value.into().map(f64::from);
+/// Hinges and sliders start at zero and need room to move.
+pub(crate) fn spans_zero(min: f32, max: f32, end: f32) -> bool {
+    (-end..=0.).contains(&min) && (0.0..=end).contains(&max) && min < max
+}
+
+fn unit(v: [f64; 3]) -> Result<[f64; 3], Error> {
     let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     if !length.is_finite() || length == 0. {
         return Err(Error::InvalidValue);
     }
-    crate::world::vector(v.map(|x| (x / length) as f32))
+    Ok(v.map(|x| x / length))
+}
+
+pub(crate) fn unit_axis(value: impl Into<[f32; 3]>) -> Result<[f32; 3], Error> {
+    // Squaring a finite f32 axis in single precision can overflow or underflow.
+    Ok(unit(value.into().map(f64::from))?.map(|x| x as f32))
+}
+
+/// Two unit axes at right angles. The second only loses its part along the first.
+pub(crate) fn unit_axes(
+    first: impl Into<[f32; 3]>,
+    second: impl Into<[f32; 3]>,
+) -> Result<([f32; 3], [f32; 3]), Error> {
+    let a = unit(first.into().map(f64::from))?;
+    let b = unit(second.into().map(f64::from))?;
+    let along: f64 = (0..3).map(|i| a[i] * b[i]).sum();
+    if along.abs() > 0.999 {
+        return Err(Error::InvalidValue);
+    }
+    let b = unit(std::array::from_fn(|i| b[i] - along * a[i]))?;
+    Ok((a.map(|x| x as f32), b.map(|x| x as f32)))
+}
+
+fn perpendicular(axis: [f32; 3]) -> [f32; 3] {
+    // SAFETY: The axis is a unit vector and outlives the call.
+    read(|v| unsafe { Vec3_GetNormalizedPerpendicular_into(&raw const axis, v) })
 }
 
 /// A stable identity in one world. Removing either body invalidates the joint.
@@ -281,17 +589,100 @@ struct Endpoint {
     slot: usize,
 }
 
+/// The constraint by its concrete type, so using it needs no lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum Native {
+    Fixed(*mut FixedConstraint),
+    Point(*mut PointConstraint),
+    Distance(*mut DistanceConstraint),
+    Hinge(*mut HingeConstraint),
+    Slider(*mut SliderConstraint),
+    Cone(*mut ConeConstraint),
+    SwingTwist(*mut SwingTwistConstraint),
+    SixDof(*mut SixDOFConstraint),
+    Path(*mut PathConstraint),
+    Pulley(*mut PulleyConstraint),
+    Gear(*mut GearConstraint),
+    RackAndPinion(*mut RackAndPinionConstraint),
+}
+
+impl Native {
+    /// The caller supplies a live constraint of a type that this crate creates.
+    unsafe fn new(joint: *mut TwoBodyConstraint) -> Self {
+        // SAFETY: Each cast follows the type that Jolt reports.
+        unsafe {
+            match Constraint_GetSubType(TwoBodyConstraint_as_Constraint(joint)) {
+                EConstraintSubType::Fixed => {
+                    Self::Fixed(FixedConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Point => {
+                    Self::Point(PointConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Distance => {
+                    Self::Distance(DistanceConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Hinge => {
+                    Self::Hinge(HingeConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Slider => {
+                    Self::Slider(SliderConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Cone => {
+                    Self::Cone(ConeConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::SwingTwist => {
+                    Self::SwingTwist(SwingTwistConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::SixDOF => {
+                    Self::SixDof(SixDOFConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Path => {
+                    Self::Path(PathConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Pulley => {
+                    Self::Pulley(PulleyConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::Gear => {
+                    Self::Gear(GearConstraint_from_TwoBodyConstraint(joint))
+                }
+                EConstraintSubType::RackAndPinion => {
+                    Self::RackAndPinion(RackAndPinionConstraint_from_TwoBodyConstraint(joint))
+                }
+                _ => unreachable!("unknown Jolt constraint type"),
+            }
+        }
+    }
+}
+
+impl Native {
+    /// The caller supplies a live gear or rack and pinion, with null or live joints of the
+    /// matching types.
+    unsafe fn set_gears(self, first: *const Constraint, second: *const Constraint) {
+        // SAFETY: As above.
+        unsafe {
+            match self {
+                Self::Gear(gear) => GearConstraint_SetConstraints(gear, first, second),
+                Self::RackAndPinion(rack) => {
+                    RackAndPinionConstraint_SetConstraints(rack, first, second);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 struct JointEntry {
     first: Endpoint,
     second: Option<Endpoint>,
     // ConstraintManager owns the native constraint until removal.
-    native: NonNull<TwoBodyConstraint>,
+    joint: NonNull<TwoBodyConstraint>,
+    native: Native,
 }
 
 impl JointEntry {
     fn constraint(&self) -> *mut Constraint {
         // SAFETY: Jolt keeps the constraint until `remove_joint` has taken its entry.
-        unsafe { TwoBodyConstraint_as_Constraint(self.native.as_ptr()) }
+        unsafe { TwoBodyConstraint_as_Constraint(self.joint.as_ptr()) }
     }
 }
 
@@ -299,15 +690,20 @@ impl JointEntry {
 pub(crate) struct Joints {
     entries: Store<JointEntry>,
     by_body: HashMap<u32, Vec<JointId>>,
+    // Each gear with the hinges or slider that it reads.
+    links: Vec<(JointId, [JointId; 2])>,
 }
 
 impl Joints {
-    fn insert(
+    /// The caller supplies a live constraint between these bodies.
+    pub(crate) unsafe fn insert(
         &mut self,
         first: &BodyId,
         second: Option<&BodyId>,
-        native: NonNull<TwoBodyConstraint>,
+        joint: NonNull<TwoBodyConstraint>,
     ) -> JointId {
+        // SAFETY: The caller supplies a live constraint.
+        let native = unsafe { Native::new(joint.as_ptr()) };
         JointId(self.entries.insert_with(|id| {
             let mut attach = |body: &BodyId| {
                 let list = self.by_body.entry(body.bits()).or_default();
@@ -321,6 +717,7 @@ impl Joints {
             JointEntry {
                 first: attach(first),
                 second: second.map(attach),
+                joint,
                 native,
             }
         }))
@@ -350,7 +747,33 @@ impl Joints {
         if let Some(second) = &entry.second {
             self.detach(second);
         }
+        // Gears read the bodies of the joints they are linked to, so those joints must exist.
+        self.links.retain(|(gear, joints)| {
+            if joints.contains(id) {
+                let native = self.entries.get(&gear.0).expect("linked gear").native;
+                // SAFETY: A stored entry has a live constraint. Null detaches the other two.
+                unsafe { native.set_gears(ptr::null(), ptr::null()) };
+                return false;
+            }
+            gear != id
+        });
         Some(entry)
+    }
+
+    /// Whether gears act on the body, which fails without inertia.
+    pub(crate) fn has_gears(&self, body: &BodyId) -> bool {
+        self.by_body.get(&body.bits()).is_some_and(|joints| {
+            joints.iter().any(|id| {
+                matches!(
+                    self.native(id),
+                    Some(Native::Gear(_) | Native::RackAndPinion(_))
+                )
+            })
+        })
+    }
+
+    pub(crate) fn native(&self, id: &JointId) -> Option<Native> {
+        Some(self.entries.get(&id.0)?.native)
     }
 
     pub(crate) unsafe fn shape_delta(
@@ -358,22 +781,21 @@ impl Joints {
         body: &BodyId,
         old: *const Shape,
         new: *const Shape,
-    ) -> Option<Owned<Vec3>> {
-        // SAFETY: The caller supplies live shapes.
-        self.by_body.contains_key(&body.bits()).then(|| unsafe {
-            let old = Shape_GetCenterOfMass(old);
-            let delta = Shape_GetCenterOfMass(new);
-            Vec3_sub_assign(delta.as_ptr(), old.as_ptr());
-            delta
+    ) -> Option<[f32; 3]> {
+        self.by_body.contains_key(&body.bits()).then(|| {
+            // SAFETY: The caller supplies live shapes.
+            let center = |shape| read(|v| unsafe { Shape_GetCenterOfMass_into(shape, v) });
+            let (old, new): ([f32; 3], [f32; 3]) = (center(old), center(new));
+            std::array::from_fn(|i| new[i] - old[i])
         })
     }
 
-    pub(crate) fn notify_shape_changed(&self, body: &BodyId, delta: Owned<Vec3>) {
+    pub(crate) fn notify_shape_changed(&self, body: &BodyId, delta: [f32; 3]) {
         for id in &self.by_body[&body.bits()] {
             let entry = self.entries.get(&id.0).expect("connected joint");
             // SAFETY: The constraint and its body are live. Jolt copies the delta.
             unsafe {
-                Constraint_NotifyShapeChanged(entry.constraint(), body.as_raw(), delta.as_ptr());
+                Constraint_NotifyShapeChanged(entry.constraint(), body.bits(), &raw const delta);
             }
         }
     }
@@ -389,6 +811,24 @@ impl World {
         second: Option<&BodyId>,
         joint: Joint,
     ) -> Result<JointId, Error> {
+        self.check_joint_bodies(first, second)?;
+        if matches!(joint, Joint::Gear { .. } | Joint::RackAndPinion { .. }) {
+            // Jolt reads the inertia of both bodies without checking that they have one.
+            let dynamic = |body| self.motion(body) == Motion::Dynamic;
+            if !dynamic(first) || !second.is_some_and(dynamic) {
+                return Err(Error::InvalidMotion);
+            }
+        }
+        // SAFETY: Creating the world registered Jolt's allocator.
+        let settings = unsafe { joint.settings()? };
+        Ok(self.connect(first, second, false, &settings))
+    }
+
+    pub(crate) fn check_joint_bodies(
+        &mut self,
+        first: &BodyId,
+        second: Option<&BodyId>,
+    ) -> Result<(), Error> {
         if !self.contains(first)
             || second.is_some_and(|other| other == first || !self.contains(other))
         {
@@ -401,27 +841,86 @@ impl World {
         if self.joint_count() >= u32::MAX as usize {
             return Err(Error::InvalidCapacity);
         }
-        // SAFETY: `rigid` checked both bodies, and the world is borrowed exclusively.
+        Ok(())
+    }
+
+    /// Creates a constraint between bodies that `check_joint_bodies` accepted. Without a second
+    /// body, the world takes its place, or the place of the first if `world_first` is set.
+    pub(crate) fn connect(
+        &mut self,
+        first: &BodyId,
+        second: Option<&BodyId>,
+        world_first: bool,
+        settings: &Owned<TwoBodyConstraintSettings>,
+    ) -> JointId {
+        // SAFETY: Both bodies are live and rigid, and the world is borrowed exclusively. Jolt
+        // attaches a constraint with an invalid body ID to the world.
         unsafe {
             let bodies = self.bodies_mut();
-            let invalid;
-            let end = if let Some(body) = second {
-                body.as_raw()
-            } else {
-                invalid = BodyID_new();
-                invalid.as_ptr()
-            };
+            let mut ends = [
+                first.bits(),
+                second.map_or_else(|| BodyID_cInvalidBodyID(), BodyId::bits),
+            ];
+            if world_first && second.is_none() {
+                ends.swap(0, 1);
+            }
             // CreateConstraint returns a fresh object with zero references.
             // AddConstraint stores the first reference in Jolt's constraint manager.
-            let native = joint.create(bodies, first.as_raw(), end)?;
+            let joint = NonNull::new(BodyInterface_CreateConstraint(
+                bodies,
+                settings.as_ptr(),
+                ends[0],
+                ends[1],
+            ))
+            .expect("Jolt constraint constructor returned null");
             PhysicsSystem_AddConstraint(
                 self.as_raw(),
-                TwoBodyConstraint_as_Constraint(native.as_ptr()),
+                TwoBodyConstraint_as_Constraint(joint.as_ptr()),
             );
-            let id = self.joints.insert(first, second, native);
-            BodyInterface_ActivateConstraint(bodies, native.as_ptr());
-            Ok(id)
+            let id = self.joints.insert(first, second, joint);
+            BodyInterface_ActivateConstraint(bodies, joint.as_ptr());
+            self.structure_changed();
+            id
         }
+    }
+
+    /// Stops a [`Joint::Gear`] or [`Joint::RackAndPinion`] from drifting, by comparing the angles
+    /// of the joints that hold its bodies. Pass the hinge of the first body, then the hinge or
+    /// slider of the second, along the same axes. The gears must be second in those joints, so
+    /// attach them to a static body rather than to the world.
+    pub fn link_gears(
+        &mut self,
+        gears: &JointId,
+        first: &JointId,
+        second: &JointId,
+    ) -> Result<(), Error> {
+        let entry = |id: &JointId| self.joints.entries.get(&id.0).ok_or(Error::InvalidJoint);
+        let (native, a, b) = (entry(gears)?.native, entry(first)?, entry(second)?);
+        match (native, a.native, b.native) {
+            (Native::Gear(_), Native::Hinge(_), Native::Hinge(_))
+            | (Native::RackAndPinion(_), Native::Hinge(_), Native::Slider(_)) => {}
+            _ => return Err(Error::InvalidJoint),
+        }
+        let (first_gear, second_gear) = self.joint_bodies(gears).expect("checked joint");
+        for (hinge, gear) in [(first, Some(first_gear)), (second, second_gear)] {
+            // Jolt measures how the second body moves relative to the first.
+            if self.joint_bodies(hinge).expect("checked joint").1 != gear {
+                return Err(Error::InvalidJoint);
+            }
+        }
+        let (a, b) = (a.constraint(), b.constraint());
+        // SAFETY: All three constraints are live. Removing a linked joint detaches the gears.
+        unsafe { native.set_gears(a, b) };
+        let links = &mut self.joints.links;
+        links.retain(|(gear, _)| gear != gears);
+        links.push((gears.clone(), [first.clone(), second.clone()]));
+        Ok(())
+    }
+
+    /// The native constraint, until the joint is removed. Raw operations must keep it in the world
+    /// and preserve its bodies.
+    pub fn joint_as_raw(&self, id: &JointId) -> Option<*mut TwoBodyConstraint> {
+        Some(self.joints.entries.get(&id.0)?.joint.as_ptr())
     }
 
     /// The number of joints in this world.
@@ -461,7 +960,7 @@ impl World {
             if Constraint_GetEnabled(constraint) != enabled {
                 Constraint_SetEnabled(constraint, enabled);
                 Constraint_ResetWarmStart(constraint);
-                let native = entry.native.as_ptr();
+                let native = entry.joint.as_ptr();
                 BodyInterface_ActivateConstraint(self.bodies_mut(), native);
             }
         }
@@ -475,9 +974,10 @@ impl World {
         };
         // SAFETY: The constraint and its bodies are live until this releases the constraint.
         unsafe {
-            BodyInterface_ActivateConstraint(self.bodies_mut(), entry.native.as_ptr());
+            BodyInterface_ActivateConstraint(self.bodies_mut(), entry.joint.as_ptr());
             PhysicsSystem_RemoveConstraint(self.as_raw(), entry.constraint());
         }
+        self.structure_changed();
         true
     }
 

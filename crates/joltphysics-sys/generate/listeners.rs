@@ -2,6 +2,26 @@ use super::{Abi, Generator, callbacks::CallbackArgs, scalar};
 use clang::{Entity, EntityKind, TypeKind};
 use std::fmt::Write;
 
+/// Lists the methods that a subclass can override, including those of the bases.
+fn virtual_methods<'tu>(class: Entity<'tu>, methods: &mut Vec<Entity<'tu>>) {
+    for c in class.get_children() {
+        if c.get_kind() == EntityKind::BaseSpecifier {
+            let base = c.get_type().unwrap().get_canonical_type();
+            virtual_methods(
+                base.get_declaration().unwrap().get_definition().unwrap(),
+                methods,
+            );
+        } else if c.get_kind() == EntityKind::Method && c.is_virtual_method() {
+            let signature = |m: &Entity| (m.get_name(), m.get_type().map(|t| t.get_display_name()));
+            // The most derived class comes last. Two bases can also share a signature.
+            match methods.iter_mut().find(|m| signature(m) == signature(&c)) {
+                Some(method) => *method = c,
+                None => methods.push(c),
+            }
+        }
+    }
+}
+
 impl<'tu> Generator<'tu> {
     pub(crate) fn listeners(&mut self, class: Entity<'tu>, name: &str) {
         if !matches!(
@@ -20,16 +40,14 @@ impl<'tu> Generator<'tu> {
                 | "ObjectLayerPairFilter"
                 | "ObjectVsBroadPhaseLayerFilter"
                 | "BroadPhaseLayerFilter"
+                | "StateRecorder"
         ) {
             return;
         }
 
-        let methods: Vec<_> = class
-            .get_children()
-            .into_iter()
-            .filter(|m| m.get_kind() == EntityKind::Method && m.is_virtual_method())
-            .filter(|m| name != "GroupFilter" || m.get_name().as_deref() == Some("CanCollide"))
-            .collect();
+        let mut methods = Vec::new();
+        virtual_methods(class, &mut methods);
+        methods.retain(|m| name != "GroupFilter" || m.get_name().as_deref() == Some("CanCollide"));
         assert!(!methods.is_empty(), "no callbacks found on {name}");
         let default = if methods.iter().any(Entity::is_pure_virtual_method) {
             ""

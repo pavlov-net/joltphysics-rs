@@ -7,6 +7,7 @@ use std::ptr::NonNull;
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
+    clippy::trivially_copy_pass_by_ref,
     clippy::undocumented_unsafe_blocks,
     clippy::upper_case_acronyms,
     rustdoc::bare_urls,
@@ -14,7 +15,7 @@ use std::ptr::NonNull;
     rustdoc::invalid_html_tags
 )]
 mod bindings {
-    use super::{Delete, Owned};
+    use super::{Delete, Owned, Upcast};
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 pub use bindings::*;
@@ -27,6 +28,16 @@ pub unsafe trait Delete {
     /// # Safety
     /// Pass one live owned pointer, with no outstanding borrows.
     unsafe fn delete(ptr: *mut Self);
+}
+
+/// A class that can be released through a pointer to a base.
+///
+/// # Safety
+/// Deleting the base must do the same as deleting the class.
+pub unsafe trait Upcast<Base: Delete>: Delete {
+    /// # Safety
+    /// Pass a live object.
+    unsafe fn upcast(ptr: *mut Self) -> *mut Base;
 }
 
 /// Owns one native object, or one reference to it, and releases it when dropped.
@@ -45,6 +56,15 @@ impl<T: Delete> Owned<T> {
     /// Borrows the object until this owner is dropped.
     pub fn as_ptr(&self) -> *mut T {
         self.0.as_ptr()
+    }
+
+    /// Owns the object as one of its bases.
+    pub fn upcast<Base: Delete>(self) -> Owned<Base>
+    where
+        T: Upcast<Base>,
+    {
+        // SAFETY: The object is live, and the trait promises that its base releases it.
+        unsafe { Owned::from_raw(T::upcast(self.into_raw())) }
     }
 
     /// Releases ownership without destroying the object.

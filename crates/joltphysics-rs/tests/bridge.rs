@@ -30,20 +30,15 @@ fn collector_and_contact_listener_see_the_same_bodies() {
         .unwrap();
     // SAFETY: The world and the callback data outlive the listener.
     unsafe {
-        #[cfg(jolt_double_precision)]
-        let start = DVec3_new_f64_f64_f64(0., 3., 0.);
-        #[cfg(not(jolt_double_precision))]
-        let start = Vec3_new_f32_f32_f32(0., 3., 0.);
-        let delta = Vec3_new_f32_f32_f32(0., -4., 0.);
-        let ray = RRayCast_new_ray(start.as_ptr(), delta.as_ptr());
+        let ray = RRayCast_new_ray(&[0., 3., 0.], &[0., -4., 0.]);
         let hits = AllHitCastRayCollector_new();
-        let settings = RayCastSettings_new();
+        let settings = RayCastSettingsData::defaults();
         let broad = BroadPhaseLayerFilter_new();
         let layer = ObjectLayerFilter_new();
         let body = BodyFilter_new();
         let shape = ShapeFilter_new();
         NarrowPhaseQuery_CastRay_RRayCast_RayCastSettings_CollisionCollector_RayCastResult_CollisionCollectorTraitsCastRay_BroadPhaseLayerFilter_ObjectLayerFilter_BodyFilter_ShapeFilter_const(
-            PhysicsSystem_GetNarrowPhaseQuery(world.as_raw()),ray.as_ptr(),settings.as_ptr(),
+            PhysicsSystem_GetNarrowPhaseQuery(world.as_raw()),ray.as_ptr(),&raw const settings,
             AllHitCastRayCollector_as_CastRayCollector(hits.as_ptr()),
             broad.as_ptr(),layer.as_ptr(),body.as_ptr(),shape.as_ptr()
         );
@@ -54,10 +49,7 @@ fn collector_and_contact_listener_see_the_same_bodies() {
                 hits.as_ptr(),
                 i,
             ));
-            assert!(BodyID_eq(
-                BroadPhaseCastResult_mBodyID_const(hit),
-                expected.as_raw()
-            ));
+            assert_eq!(BroadPhaseCastResult_mBodyID(hit), expected.bits());
             assert_eq!(BroadPhaseCastResult_mFraction(hit), fraction);
         }
 
@@ -92,14 +84,13 @@ fn world_and_shape_cast_preserve_submeter_offsets() {
     unsafe {
         let sphere = SphereShape_new_f32_PhysicsMaterial(1.0, std::ptr::null());
         let shape = ConvexShape_as_Shape(SphereShape_as_ConvexShape(sphere.as_ptr()));
-        let identity = DMat44_sIdentity();
-        let offset = DVec3_new_f64_f64_f64(x, 0., 0.);
-        let translation = DMat44_sTranslation(offset.as_ptr());
-        let one = Vec3_sReplicate(1.);
-        let direction = Vec3_sAxisX();
-        let cast = RShapeCast_new_cast(shape, one.as_ptr(), identity.as_ptr(), direction.as_ptr());
-        let shifted = RShapeCast_PostTransformed(cast.as_ptr(), translation.as_ptr());
-        let point = RShapeCast_GetPointOnRay(shifted.as_ptr(), 0.5);
-        assert_eq!(DVec3_GetX(point.as_ptr()), x + 0.5);
+        let mut transform = [0.; 16];
+        DMat44_sIdentity_into(&raw mut transform);
+        let cast = RShapeCast_new_cast(shape, &[1.; 3], &raw const transform, &[1., 0., 0.]);
+        DMat44_sTranslation_into(&[x, 0., 0.], &raw mut transform);
+        let shifted = RShapeCast_PostTransformed(cast.as_ptr(), &raw const transform);
+        let mut point = [0.; 3];
+        RShapeCast_GetPointOnRay_into(shifted.as_ptr(), 0.5, &raw mut point);
+        assert_eq!(point, [x + 0.5, 0., 0.]);
     }
 }
