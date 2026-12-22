@@ -256,7 +256,8 @@ impl Shape {
         self.0.native.as_ptr()
     }
 
-    /// Whether only static bodies can use this shape, as with meshes and height fields.
+    /// Whether a body needs an explicit mass and inertia to move with this shape, as with meshes,
+    /// planes and height fields.
     pub fn must_be_static(&self) -> bool {
         // SAFETY: The handle keeps the shape alive.
         unsafe { Shape_MustBeStatic(self.as_raw()) }

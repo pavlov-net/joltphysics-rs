@@ -2,7 +2,7 @@ use crate::{
     Activation, MotionQuality, ObjectLayer, Position, Real, Rotation, ShapeError, Vector,
     callbacks::Panics,
     jobs::{Jobs, Workers},
-    math::{dot, invertible, nonnegative, read, to_array, to_rotation, to_vector},
+    math::{invertible, nonnegative, read, to_array, to_rotation, to_vector},
     sys::*,
 };
 use std::{
@@ -232,7 +232,9 @@ pub struct BodySettings {
     pub max_angular_velocity: f32,
     /// Kilograms. None uses the density of the shape.
     pub mass: Option<f32>,
-    /// How hard the body is to rotate. None derives it from the shape and the mass.
+    /// How hard the body is to rotate. None derives it from the shape and the mass. A mesh, plane or
+    /// height field has neither, so a body that moves with one needs both. It collides with convex
+    /// shapes only.
     pub inertia: Option<Inertia>,
     /// The world axes along and around which a dynamic body can move.
     pub degrees_of_freedom: DegreesOfFreedom,
@@ -255,7 +257,8 @@ pub struct BodySettings {
 /// the new shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Inertia {
-    /// Moments of inertia around the principal axes, in kg m². Their length must be above 1e-6.
+    /// Moments of inertia around the principal axes, in kg m². One that is much smaller than the
+    /// largest loses precision, because Jolt stores them in one `f32` tensor first.
     pub moments: Vector,
     /// Orientation of the principal axes relative to the body. A unit quaternion, in XYZW order
     /// with array math.
@@ -276,8 +279,7 @@ impl Inertia {
     fn tensor(self) -> Result<[f32; 16], Error> {
         let moments = to_array(self.moments);
         let axes = checked_rotation(self.axes)?;
-        // Jolt replaces an inertia near zero with that of a sphere with a radius of one meter.
-        if !moments.into_iter().all(invertible) || dot(moments, moments) <= 1e-12 {
+        if !moments.into_iter().all(invertible) {
             return Err(Error::InvalidValue);
         }
         // SAFETY: The arguments outlive the calls, and the quaternion is normalized.
@@ -963,7 +965,9 @@ pub(crate) fn body_data(
     shape: &crate::Shape,
     settings: &BodySettings,
 ) -> Result<BodyCreationSettingsData, Error> {
-    if settings.motion != Motion::Static || settings.allow_motion_change {
+    let moves = settings.motion != Motion::Static || settings.allow_motion_change;
+    // Otherwise the shape supplies what is missing.
+    if moves && (settings.mass.is_none() || settings.inertia.is_none()) {
         if shape.must_be_static() {
             return Err(Error::InvalidMotion);
         }

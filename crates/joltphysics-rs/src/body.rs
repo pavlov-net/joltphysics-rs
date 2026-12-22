@@ -608,7 +608,8 @@ impl World {
     /// before every step for each body that touches the water. Returns false if this one doesn't.
     ///
     /// The surface is a plane through a point, with a normal of any nonzero length that points out of
-    /// the water. Fails for a body that can't move along any axis.
+    /// the water. Fails for a body that can't move along any axis, and for a mesh, which has no
+    /// volume.
     pub fn apply_buoyancy(
         &mut self,
         body: &BodyId,
@@ -620,6 +621,10 @@ impl World {
         // Jolt divides by the inverse mass.
         if !self.mass(body)?.is_finite() {
             return Err(Error::InvalidMotion);
+        }
+        // SAFETY: `mass` checked the body, which keeps its shape alive.
+        if unsafe { Shape_MustBeStatic(Body_GetShape(self.exclusive_body(body))) } {
+            return Err(Error::InvalidShape);
         }
         let surface = checked_position(surface)?;
         let normal = unit_axis(normal)?;
