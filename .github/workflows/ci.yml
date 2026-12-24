@@ -35,7 +35,7 @@ jobs:
         with:
           tool: typos
       # typos, rustfmt and clippy with the default features.
-      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+      - uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
       - run: cargo clippy --locked --workspace --all-targets --no-default-features
       - run: cargo clippy --locked --workspace --all-targets --features double-precision,object-layer-u32,debug-renderer,asserts
       - run: cargo doc --locked --workspace --no-deps --features debug-renderer
