@@ -13,13 +13,18 @@ use std::{
 
 // Jolt's instruction set definitions with the Rust target features each one relies on.
 // Compilers can emit any of the AVX2 row's instructions once AVX2 is on.
-const X86_FEATURES: [(&str, &[&str]); 8] = [
+const X86_FEATURES: [(&str, &[&str]); 9] = [
     ("JPH_USE_SSE4_1", &["sse4.1"]),
     ("JPH_USE_SSE4_2", &["sse4.2", "popcnt"]),
     ("JPH_USE_AVX", &["avx", "popcnt"]),
     (
         "JPH_USE_AVX2",
         &["avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "popcnt"],
+    ),
+    // Jolt only names the first three, but Visual Studio's option turns on all of them.
+    (
+        "JPH_USE_AVX512",
+        &["avx512f", "avx512vl", "avx512dq", "avx512bw", "avx512cd"],
     ),
     ("JPH_USE_LZCNT", &["lzcnt"]),
     ("JPH_USE_TZCNT", &["bmi1"]),
@@ -245,7 +250,9 @@ fn main() {
             } else {
                 "/fp:fast"
             });
-            if defines.contains(&"JPH_USE_AVX2") {
+            if defines.contains(&"JPH_USE_AVX512") {
+                native.flag("/arch:AVX512");
+            } else if defines.contains(&"JPH_USE_AVX2") {
                 native.flag("/arch:AVX2");
             } else if defines.contains(&"JPH_USE_AVX") {
                 native.flag("/arch:AVX");

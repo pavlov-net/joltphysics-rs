@@ -95,7 +95,7 @@ Jolt allocates memory with Rust's global allocator.
 ## Performance
 
 Jolt is always built with optimizations, for the CPU features that Rust targets. To use AVX2 on CPUs that
-support it, build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+support it, build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`. For AVX-512, use `x86-64-v4`.
 
 If your `ContactListener` doesn't override `validate`, return `false` from `validates`. Jolt can then reuse
 contacts between bodies that have barely moved.
