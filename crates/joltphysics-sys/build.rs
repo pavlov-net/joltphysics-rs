@@ -245,7 +245,13 @@ fn main() {
             }
         }
     } else {
-        native.flags(["-fno-rtti", "-fno-exceptions", "-pthread"]);
+        native.flags([
+            "-fno-rtti",
+            "-fno-exceptions",
+            "-pthread",
+            // GCC notes where its calling convention once changed.
+            "-Wno-psabi",
+        ]);
         native.flag(if fused {
             "-ffp-contract=fast"
         } else {
