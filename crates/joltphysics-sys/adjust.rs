@@ -7,22 +7,9 @@ use std::{
 
 /// Each source's name, and the text to replace in it.
 const ADJUSTMENTS: &[(&str, &[(&str, &str)])] = &[
-    // TryGetBody reads mBodies.size() with just a per-body lock. Populate the
-    // free list up front so concurrent insertions never grow the array.
     (
         "BodyManager",
         &[
-            (
-                "mBodies.reserve(inMaxBodies);",
-                r#"    mBodies.resize(inMaxBodies);
-    for (uint32 index = inMaxBodies; index > 0; )
-    {
-        --index;
-        mBodies[index] = reinterpret_cast<Body *>(mBodyIDFreeListStart);
-        mBodyIDFreeListStart = (uintptr_t(index) << cFreedBodyIndexShift) | cIsFreedBody;
-    }
-"#,
-            ),
             // A shape or sensor change queues an ID until the next active update.
             // Retire that entry before the slot and its sequence number can be reused.
             (
@@ -129,15 +116,6 @@ const ADJUSTMENTS: &[(&str, &[(&str, &str)])] = &[
             }"#,
             ),
         ],
-    ),
-    // LFHMAllocator checks for exhaustion before reserving a block with fetch_add.
-    // Leave room for all workers to pass the check without wrapping the 32-bit offset.
-    (
-        "ContactConstraintManager",
-        &[(
-            "inCachedManifoldsSize, uint64(~uint(0))",
-            "inCachedManifoldsSize, uint64(~uint(0)) - uint64(cAllocatorBlockSize) * PhysicsUpdateContext::cMaxConcurrency",
-        )],
     ),
     // Compound queries can queue four children per node. Saved trees bypass the
     // builder, so grow both traversal stacks even when loading an existing tree.
