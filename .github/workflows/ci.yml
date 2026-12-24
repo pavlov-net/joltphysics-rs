@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, pavlov/project-thread-sul318]
+    branches: [main]
   pull_request:
     branches: [main]
 
