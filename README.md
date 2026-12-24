@@ -17,7 +17,7 @@ You'll need Rust 1.100.1 or newer and a C++17 compiler.
 Some builds also generate the bindings to Jolt, which needs libclang:
 
 - Builds from a git checkout.
-- Builds with the `double-precision`, `object-layer-u32`, `asserts`, `vulkan`, `dx12` or `metal` feature.
+- Builds with the `object-layer-u32`, `asserts`, `vulkan`, `dx12` or `metal` feature.
 - Builds for 32-bit targets.
 
 If such a build can't find libclang, set `LIBCLANG_PATH` to the directory containing its shared library.
