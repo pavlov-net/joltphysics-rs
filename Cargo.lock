@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "joltphysics-rs"
-version = "0.3.2+5.7.0"
+version = "0.3.3+5.7.0"
 dependencies = [
  "glam",
  "joltphysics-sys",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "joltphysics-sys"
-version = "0.3.2+5.7.0"
+version = "0.3.3+5.7.0"
 dependencies = [
  "cc",
  "clang",
