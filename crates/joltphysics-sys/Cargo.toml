@@ -12,12 +12,10 @@ categories = ["external-ffi-bindings", "game-development", "simulation"]
 include = [
     "/build.rs",
     "/generate/",
-    "/CMakeLists.txt",
-    "/*.cmake",
+    "/adjust.rs",
+    "/bindings/",
     "/src/",
-    # The submodule's library sources, its build files and its license.
-    "/vendor/JoltPhysics/Build/CMakeLists.txt",
-    "/vendor/JoltPhysics/Build/Config.cmake.in",
+    # The submodule's library sources and its license.
     "/vendor/JoltPhysics/Jolt/",
     "/vendor/JoltPhysics/LICENSE",
     "/README.md",
@@ -38,8 +36,8 @@ dx12 = []
 metal = []
 
 [build-dependencies]
+cc = { version = "1.15.0", features = ["parallel"] }
 clang = { version = "2.1.0", features = ["runtime", "clang_10_0"] }
-cmake = "0.1.58"
 
 [lints]
 workspace = true

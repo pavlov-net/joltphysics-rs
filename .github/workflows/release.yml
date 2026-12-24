@@ -55,9 +55,11 @@ jobs:
       - name: Install the Rust toolchain
         run: rustup toolchain install
 
-      # `cargo publish` builds each packaged crate.
-      - name: Install libclang
-        run: sudo apt-get update && sudo apt-get install --yes libclang-dev
+      # joltphysics-sys includes its bindings, so that its users don't need libclang.
+      - name: Generate the bindings
+        run: |
+          sudo apt-get update && sudo apt-get install --yes libclang-dev
+          crates/joltphysics-sys/bundle-bindings.sh
 
       # New crates' first versions are published by hand, before crates.io accepts Trusted
       # Publishing for them, and a rerun may find some crates uploaded already.
@@ -103,5 +105,6 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           PACKAGES: ${{ steps.unpublished.outputs.packages }}
-        # PACKAGES is unquoted so it splits into `-p` arguments.
-        run: cargo publish --locked $PACKAGES
+        # PACKAGES is unquoted so it splits into `-p` arguments. Git doesn't track the bindings,
+        # which Cargo calls dirty.
+        run: cargo publish --locked --allow-dirty $PACKAGES

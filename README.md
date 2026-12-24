@@ -12,8 +12,15 @@ cargo add joltphysics-rs
 ```
 
 Import the crate as `jolt`. The crates include Jolt's source and build it locally.
-You'll need Rust 1.100.1 or newer, a C++17 compiler, CMake 3.20 or newer and libclang.
-If the build can't find libclang, set `LIBCLANG_PATH` to the directory containing its shared library.
+You'll need Rust 1.100.1 or newer and a C++17 compiler.
+
+Some builds also generate the bindings to Jolt, which needs libclang:
+
+- Builds from a git checkout.
+- Builds with the `double-precision`, `object-layer-u32`, `asserts`, `vulkan`, `dx12` or `metal` feature.
+- Builds for 32-bit targets.
+
+If such a build can't find libclang, set `LIBCLANG_PATH` to the directory containing its shared library.
 Visual Studio's headers need a recent libclang. Its "C++ Clang tools for Windows" component has one that works.
 
 ## Drop a ball onto a floor
@@ -83,12 +90,12 @@ Jolt allocates memory with Rust's global allocator.
 | `cross-platform-deterministic` | Enables Jolt's deterministic floating-point settings. |
 | `debug-renderer` | Captures debug geometry with `World::debug_draw`. |
 | `asserts` | Enables Jolt's C++ assertions. |
-| `vulkan`, `dx12`, `metal` | Build Jolt's own GPU compute backends, for use through `jolt::sys`. `GpuHair` doesn't need them. Each requires the corresponding SDK and shader tools. They are untested. |
+| `vulkan`, `dx12`, `metal` | Build Jolt's own GPU compute backends, for use through `jolt::sys`. `GpuHair` doesn't need them. They need the headers of the corresponding SDK, and your application compiles the shaders. They are untested. |
 
 ## Performance
 
 Jolt is always built with optimizations, for the CPU features that Rust targets. To use AVX2 on CPUs that
-support it, build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+support it, build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`. For AVX-512, use `x86-64-v4`.
 
 If your `ContactListener` doesn't override `validate`, return `false` from `validates`. Jolt can then reuse
 contacts between bodies that have barely moved.

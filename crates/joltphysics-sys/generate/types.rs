@@ -22,6 +22,11 @@ pub(crate) fn cpp_name(t: Type) -> String {
 /// Protected classes that appear in the virtual methods of a class that Rust can subclass.
 pub(crate) const PROTECTED: &[&str] = &["JPH::JobSystem::Job"];
 
+/// Whether a type stands for SIMD registers, which differ between CPUs and compilers.
+pub(crate) fn simd(cpp: &str) -> bool {
+    matches!(cpp, "JPH::DVec3::Type" | "float64x2x2_t") || cpp.starts_with("__m")
+}
+
 #[derive(Clone)]
 pub(crate) struct Abi {
     pub cpp: String,
@@ -89,18 +94,24 @@ impl Abi {
 
 pub(crate) fn scalar(t: Type) -> Result<Abi, String> {
     let name = t.get_display_name();
-    let cpp = name.trim_start_matches("const ");
+    let mut cpp = name.trim_start_matches("const ");
     let rs = match t.get_kind() {
         T::Void => return Ok(Abi::void()),
         T::Bool => "bool".into(),
         T::Float => "f32".into(),
         T::Double => "f64".into(),
         T::Enum => ident(cpp),
-        _ if t.is_integer() => format!(
-            "{}{}",
-            if t.is_signed_integer() { 'i' } else { 'u' },
-            t.get_sizeof().unwrap() * 8
-        ),
+        // Whether it is signed depends on the platform.
+        T::CharS | T::CharU => "::core::ffi::c_char".into(),
+        _ if t.is_signed_integer() => {
+            let size = t.get_sizeof().unwrap();
+            if size == 8 {
+                // `long` only has 32 bits on Windows.
+                cpp = "int64_t";
+            }
+            format!("i{}", size * 8)
+        }
+        _ if t.is_integer() => format!("u{}", t.get_sizeof().unwrap() * 8),
         _ => return Err(format!("unsupported type {name}")),
     };
     Ok(Abi::new(cpp, rs))
@@ -118,6 +129,9 @@ impl<'tu> Generator<'tu> {
                     || cpp.contains("lambda at")
                 {
                     return Err(format!("unnamed record {cpp}"));
+                }
+                if simd(cpp) {
+                    return Err("SIMD register".into());
                 }
                 if let Some(d) = t.get_declaration()
                     && !public(d)

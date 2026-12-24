@@ -4,7 +4,7 @@
 
 `vendor/JoltPhysics/` holds files from <https://github.com/jrouwe/JoltPhysics>, at the release named
 after the `+` in the crate's version, unchanged. The build compiles adjusted copies of some of them,
-which `compat.cmake` and `compound.cmake` describe. They're under the MIT license in
+which `adjust.rs` describes. They're under the MIT license in
 `vendor/JoltPhysics/LICENSE`:
 
 > Copyright 2021 Jorrit Rouwe

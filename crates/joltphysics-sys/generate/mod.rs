@@ -1,6 +1,6 @@
 //! Generates the C++ bridge and Rust bindings for Jolt.
 
-use clang::{Accessibility, Clang, Entity, EntityKind as K, Index};
+use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Unsaved};
 use std::{fs, mem::ManuallyDrop, path::Path, process::Command};
 
 fn headers(dir: &Path, names: &mut Vec<String>, root: &Path) {
@@ -31,14 +31,6 @@ fn headers(dir: &Path, names: &mut Vec<String>, root: &Path) {
     }
 }
 
-// Unchanged timestamps let CMake keep the compiled bridge when the build script reruns.
-fn write_if_changed(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
-    let (path, text) = (path.as_ref(), text.as_ref());
-    if !fs::read(path).is_ok_and(|old| old == text) {
-        fs::write(path, text).unwrap();
-    }
-}
-
 fn public(e: Entity) -> bool {
     !matches!(
         e.get_accessibility(),
@@ -63,7 +55,7 @@ fn macos_sdk() -> String {
 /// Writes the bridge, the bindings and reports of what they cover to `out`.
 /// `clang_args` select the target and instruction set when they differ from the host's defaults.
 /// Call this once per process, because libclang stays loaded.
-pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args: &[String]) {
+pub(crate) fn generate(source: &Path, out: &Path, defines: &[&str], clang_args: &[String]) {
     fs::create_dir_all(out).unwrap();
     let mut names = Vec::new();
     let root = source.join("Jolt");
@@ -72,14 +64,24 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
     let mut includes = String::from(
         "#include <Jolt/Jolt.h>\n#include <Jolt/Physics/PhysicsSystem.h>\n#include <Jolt/Physics/Collision/Shape/ScaleHelpers.h>\n#include <Jolt/Compute/CPU/ComputeSystemCPU.h>\n#include <Jolt/Shaders/HairWrapper.h>\n",
     );
-    if defines.iter().any(|d| d == "JPH_DEBUG_RENDERER") {
+    if defines.contains(&"JPH_DEBUG_RENDERER") {
         includes.push_str("#include <Jolt/Renderer/DebugRendererSimple.h>\n");
     }
     for name in names {
         includes.push_str(&format!("#include <Jolt/{name}>\n"));
     }
     let input = out.join("api.hpp");
-    write_if_changed(&input, includes);
+    fs::write(&input, &includes).unwrap();
+    // Linux defines `size_t` and `uint64_t` as the same type, but macOS doesn't. This makes Jolt's
+    // `uint64` a type of its own for the parser, so that the bridge can name each as every platform
+    // expects.
+    let core = root.join("Core/Core.h");
+    let text = fs::read_to_string(&core).unwrap();
+    let distinct = text.replace(
+        "using uint64 = std::uint64_t;",
+        "using uint64 = unsigned long long;",
+    );
+    assert!(distinct != text, "Review how Core.h defines uint64");
 
     // Dropping `Clang` unloads libclang, and on Windows the process can then crash as it exits.
     let clang = ManuallyDrop::new(
@@ -101,7 +103,12 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
         args.extend(["-isysroot".into(), macos_sdk()]);
     }
     args.extend_from_slice(clang_args);
-    let tu = index.parser(input).arguments(&args).parse().unwrap();
+    let tu = index
+        .parser(input)
+        .arguments(&args)
+        .unsaved(&[Unsaved::new(core, distinct)])
+        .parse()
+        .unwrap();
     let errors: Vec<_> = tu
         .get_diagnostics()
         .iter()
@@ -115,7 +122,8 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
     );
 
     let mut g = Generator {
-        double: defines.iter().any(|s| s == "JPH_DOUBLE_PRECISION"),
+        double: defines.contains(&"JPH_DOUBLE_PRECISION"),
+        cpp: includes,
         ..Generator::default()
     };
     g.cpp.push_str(include_str!("support.hpp"));
@@ -167,7 +175,7 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
     g.views();
     g.callables();
     g.streams();
-    if defines.iter().any(|d| d == "JPH_DEBUG_RENDERER") {
+    if defines.contains(&"JPH_DEBUG_RENDERER") {
         g.debug();
     }
     g.collectors();
@@ -183,11 +191,25 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[String], clang_args
         writeln!(g.rust, "::std::hint::black_box({symbol} as *const ());").unwrap();
     }
     g.rust.push_str("}\n");
-    write_if_changed(out.join("types.tsv"), types);
-    write_if_changed(out.join("bridge.cpp"), g.cpp);
-    write_if_changed(out.join("bindings.rs"), g.rust);
-    write_if_changed(out.join("api.tsv"), &g.report);
-    write_if_changed(out.join("unbound.tsv"), &g.skipped);
+    // libclang spells these types out.
+    let cpp = g
+        .cpp
+        .replace("unsigned long long", "uint64_t")
+        .replace("unsigned long", "size_t");
+    assert!(
+        !cpp.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "long"),
+        "The size of long depends on the platform, so the bridge can't use it"
+    );
+    for (name, text) in [
+        ("types.tsv", &types),
+        ("bridge.cpp", &cpp),
+        ("bindings.rs", &g.rust),
+        ("api.tsv", &g.report),
+        ("unbound.tsv", &g.skipped),
+    ] {
+        fs::write(out.join(name), text).unwrap();
+    }
 }
 
 mod audit;
@@ -208,7 +230,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
-use types::{Abi, PROTECTED, cpp_name, ident, scalar};
+use types::{Abi, PROTECTED, cpp_name, ident, scalar, simd};
 
 #[derive(Default)]
 struct Generator<'tu> {
@@ -238,7 +260,7 @@ impl<'tu> Generator<'tu> {
                 continue;
             };
             let q = format!("{scope}::{name}");
-            if !public(c) && !PROTECTED.contains(&q.as_str()) {
+            if !public(c) && !PROTECTED.contains(&q.as_str()) || simd(&q) {
                 continue;
             }
             match c.get_kind() {
