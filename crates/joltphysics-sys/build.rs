@@ -48,14 +48,20 @@ fn sources(dir: &Path, metal: bool, files: &mut Vec<PathBuf>) {
 }
 
 /// Writes files that each include several C++ sources, so that the compiler reads the headers they
-/// share only a few times.
-fn combine(files: &[PathBuf], out: &Path) -> Vec<PathBuf> {
+/// share only a few times. They name no absolute paths, because compilers disagree about the
+/// encoding of those.
+fn combine(files: &[PathBuf], source: &Path, out: &Path) -> Vec<PathBuf> {
     let (combined, rest): (Vec<_>, Vec<_>) = files
         .iter()
         .partition(|file| file.extension().is_some_and(|extension| extension == "cpp"));
     let mut parts = vec![String::new(); 8];
     for (i, file) in combined.iter().enumerate() {
-        writeln!(parts[i % 8], "#include \"{}\"", file.display()).unwrap();
+        let include = match file.strip_prefix(source) {
+            Ok(path) => format!("<{}>", path.to_str().unwrap().replace('\\', "/")),
+            // The changed copies are next to these files.
+            Err(_) => format!("\"{}\"", file.file_name().unwrap().to_str().unwrap()),
+        };
+        writeln!(parts[i % 8], "#include {include}").unwrap();
     }
     let parts = parts.iter().enumerate().map(|(i, part)| {
         let path = out.join(format!("jolt{i}.cpp"));
@@ -200,7 +206,7 @@ fn main() {
         &mut files,
     );
     adjust::adjust(&mut files, &out);
-    let files = combine(&files, &out);
+    let files = combine(&files, &source, &out);
 
     let mut native = cc::Build::new();
     native

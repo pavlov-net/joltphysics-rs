@@ -94,3 +94,9 @@ fn world_and_shape_cast_preserve_submeter_offsets() {
         assert_eq!(point, [x + 0.5, 0., 0.]);
     }
 }
+
+#[test]
+fn pointer_sized_values_keep_their_sign() {
+    // SAFETY: This reads a constant.
+    assert_eq!(unsafe { JobSystem_Job_cBarrierDoneState() }, -1);
+}

@@ -94,7 +94,7 @@ impl Abi {
 
 pub(crate) fn scalar(t: Type) -> Result<Abi, String> {
     let name = t.get_display_name();
-    let cpp = name.trim_start_matches("const ");
+    let mut cpp = name.trim_start_matches("const ");
     let rs = match t.get_kind() {
         T::Void => return Ok(Abi::void()),
         T::Bool => "bool".into(),
@@ -103,11 +103,15 @@ pub(crate) fn scalar(t: Type) -> Result<Abi, String> {
         T::Enum => ident(cpp),
         // Whether it is signed depends on the platform.
         T::CharS | T::CharU => "::core::ffi::c_char".into(),
-        _ if t.is_integer() => format!(
-            "{}{}",
-            if t.is_signed_integer() { 'i' } else { 'u' },
-            t.get_sizeof().unwrap() * 8
-        ),
+        _ if t.is_signed_integer() => {
+            let size = t.get_sizeof().unwrap();
+            if size == 8 {
+                // `long` only has 32 bits on Windows.
+                cpp = "int64_t";
+            }
+            format!("i{}", size * 8)
+        }
+        _ if t.is_integer() => format!("u{}", t.get_sizeof().unwrap() * 8),
         _ => return Err(format!("unsupported type {name}")),
     };
     Ok(Abi::new(cpp, rs))

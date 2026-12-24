@@ -196,6 +196,11 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[&str], clang_args: 
         .cpp
         .replace("unsigned long long", "uint64_t")
         .replace("unsigned long", "size_t");
+    assert!(
+        !cpp.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "long"),
+        "The size of long depends on the platform, so the bridge can't use it"
+    );
     for (name, text) in [
         ("types.tsv", &types),
         ("bridge.cpp", &cpp),
