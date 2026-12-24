@@ -1,4 +1,3 @@
-#include "api.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>

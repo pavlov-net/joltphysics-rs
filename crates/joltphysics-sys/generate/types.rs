@@ -22,6 +22,11 @@ pub(crate) fn cpp_name(t: Type) -> String {
 /// Protected classes that appear in the virtual methods of a class that Rust can subclass.
 pub(crate) const PROTECTED: &[&str] = &["JPH::JobSystem::Job"];
 
+/// Whether a type stands for SIMD registers, which differ between CPUs and compilers.
+pub(crate) fn simd(cpp: &str) -> bool {
+    matches!(cpp, "JPH::DVec3::Type" | "float64x2x2_t") || cpp.starts_with("__m")
+}
+
 #[derive(Clone)]
 pub(crate) struct Abi {
     pub cpp: String,
@@ -96,6 +101,8 @@ pub(crate) fn scalar(t: Type) -> Result<Abi, String> {
         T::Float => "f32".into(),
         T::Double => "f64".into(),
         T::Enum => ident(cpp),
+        // Whether it is signed depends on the platform.
+        T::CharS | T::CharU => "::core::ffi::c_char".into(),
         _ if t.is_integer() => format!(
             "{}{}",
             if t.is_signed_integer() { 'i' } else { 'u' },
@@ -118,6 +125,9 @@ impl<'tu> Generator<'tu> {
                     || cpp.contains("lambda at")
                 {
                     return Err(format!("unnamed record {cpp}"));
+                }
+                if simd(cpp) {
+                    return Err("SIMD register".into());
                 }
                 if let Some(d) = t.get_declaration()
                     && !public(d)

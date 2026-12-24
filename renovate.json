@@ -44,7 +44,7 @@
       "matchPackageNames": ["/^https://github\\.com/jrouwe/JoltPhysics/"],
       "groupName": "Jolt Physics",
       "prBodyNotes": [
-        "If the build stops with \"Review <file>.cpp against the selected Jolt version\", update that file's adjustments in `crates/joltphysics-sys/compat.cmake` or `compound.cmake`."
+        "If the build stops with \"Review <file>.cpp against the selected Jolt version\", update that file's adjustments in `crates/joltphysics-sys/adjust.rs`."
       ]
     }
   ]

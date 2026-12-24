@@ -546,7 +546,8 @@ impl<'tu> Generator<'tu> {
                 label.push_str(
                     &raw.replace("*mut ", "ptr_")
                         .replace("*const ", "const_ptr_")
-                        .replace("::std::ffi::", ""),
+                        .replace("::std::ffi::", "")
+                        .replace("::core::ffi::c_char", "i8"),
                 );
             }
             let (ty, pass) = plain.unwrap_or((ty, pass));

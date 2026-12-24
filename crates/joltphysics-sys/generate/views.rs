@@ -50,51 +50,7 @@ impl Generator<'_> {
         writeln!(self.rust,"const _: () = assert!(size_of::<{name}>() == {size} && align_of::<{name}>() == {align});\n{checks}").unwrap();
     }
 
-    fn simd_lanes(&mut self) {
-        for (name, cpp, rs, n) in [
-            ("__m128", "float", "f32", 4),
-            ("__m128d", "double", "f64", 2),
-            ("__m256d", "double", "f64", 4),
-            ("__m128i", "uint32_t", "u32", 4),
-        ] {
-            if !self.types.contains_key(name) {
-                continue;
-            }
-            let obj = Abi::class(name);
-            let lane = Abi::new(cpp, rs);
-            self.delete(&obj);
-            writeln!(
-                self.cpp,
-                "static_assert(sizeof({name}) == {n} * sizeof({cpp}));"
-            )
-            .unwrap();
-            self.docs.insert(
-                format!("{name}_from_lanes"),
-                format!("Reads {n} native-endian {rs} lanes."),
-            );
-            self.emit(
-                &format!("{name}_from_lanes"),
-                &[lane.ptr(true)],
-                &obj.owned(),
-                &format!(
-                    "auto *value = new {name}; std::memcpy(value,a0,sizeof(*value)); return value"
-                ),
-            );
-            self.docs.insert(
-                format!("{name}_into"),
-                format!("Writes {n} native-endian {rs} lanes into the second argument."),
-            );
-            self.emit(
-                &format!("{name}_into"),
-                &[obj.ptr(true), lane.ptr(false)],
-                &Abi::void(),
-                "std::memcpy(a1,a0,sizeof(*a0))",
-            );
-        }
-    }
-
     pub(crate) fn views(&mut self) {
-        self.simd_lanes();
         // The safe layer passes the address of a stored u32 as a BodyID.
         self.cpp.push_str("static_assert(same_bytes<JPH::BodyID, uint32_t> && alignof(JPH::BodyID) == alignof(uint32_t));\n");
         // The safe layer lends the matrices of a pose as arrays.
