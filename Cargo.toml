@@ -9,10 +9,10 @@ license = "MIT"
 repository = "https://github.com/pavlov-net/joltphysics-rs"
 # Both crates share this version. Jolt's own version follows the `+`, which Cargo ignores when it
 # compares versions. The release-drafter workflow bumps this and the exact version below together.
-version = "0.3.1+5.7.0"
+version = "0.3.2+5.7.0"
 
 [workspace.dependencies]
-joltphysics-sys = { path = "crates/joltphysics-sys", version = "=0.3.1" }
+joltphysics-sys = { path = "crates/joltphysics-sys", version = "=0.3.2" }
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"
