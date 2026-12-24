@@ -71,7 +71,11 @@ impl<'tu> Generator<'tu> {
             };
             write!(cpp, ", {}", abi.cpp).unwrap();
             write!(rust, ", {name}: {}", abi.rs).unwrap();
-            native.push(format!("{} {name}", ty.get_display_name()));
+            // Jolt's Arg aliases pass by value or by reference, depending on the CPU.
+            native.push(match arg.get_display_name().trim_start_matches("JPH::") {
+                alias if alias.ends_with("Arg") => format!("JPH::{alias} {name}"),
+                _ => format!("{} {name}", ty.get_display_name()),
+            });
             write!(forward, ", {lent}").unwrap();
             self.callback_args.push(abi.clone());
             parameters.push(abi);

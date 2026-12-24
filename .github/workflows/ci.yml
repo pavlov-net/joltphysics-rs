@@ -92,8 +92,8 @@ jobs:
       - run: cargo test --locked --workspace --no-default-features --features cross-platform-deterministic,debug-renderer
       # Builds each crate from its packaged files alone, as crates.io users get them, so a file
       # missing from an `include` list fails on every platform. Git doesn't track the bindings,
-      # which Cargo calls dirty.
-      - run: cargo package --locked --workspace --allow-dirty
+      # which Cargo calls dirty. Double precision has bindings that the tests above don't use.
+      - run: cargo package --locked --workspace --allow-dirty --features double-precision
       # The other features generate their own bindings.
       - name: Install libclang
         if: runner.os == 'Linux'
