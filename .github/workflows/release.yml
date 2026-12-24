@@ -105,5 +105,6 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           PACKAGES: ${{ steps.unpublished.outputs.packages }}
-        # PACKAGES is unquoted so it splits into `-p` arguments.
-        run: cargo publish --locked $PACKAGES
+        # PACKAGES is unquoted so it splits into `-p` arguments. Git doesn't track the bindings,
+        # which Cargo calls dirty.
+        run: cargo publish --locked --allow-dirty $PACKAGES
