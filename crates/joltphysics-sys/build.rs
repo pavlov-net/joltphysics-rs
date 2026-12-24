@@ -27,20 +27,21 @@ const X86_FEATURES: [(&str, &[&str]); 8] = [
     ("JPH_USE_FMADD", &["fma"]),
 ];
 
-/// Lists Jolt's sources. Each GPU compute backend only builds on request.
-fn sources(dir: &Path, backends: &[&str], files: &mut Vec<PathBuf>) {
+/// Lists Jolt's sources. Those of a GPU compute backend are empty without its define, but only
+/// Apple's compilers take the Metal ones.
+fn sources(dir: &Path, metal: bool, files: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
     entries.sort();
     for path in entries {
-        let name = path.file_name().unwrap().to_str().unwrap();
         if path.is_dir() {
-            if !matches!(name, "DX12" | "MTL" | "VK") || backends.contains(&name) {
-                sources(&path, backends, files);
-            }
-        } else if name.ends_with(".cpp") || name.ends_with(".mm") {
+            sources(&path, metal, files);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "cpp" || metal && extension == "mm")
+        {
             files.push(path);
         }
     }
@@ -64,28 +65,24 @@ fn combine(files: &[PathBuf], out: &Path) -> Vec<PathBuf> {
     parts.chain(rest.into_iter().cloned()).collect()
 }
 
-/// The bindings that the published crate includes for this build, if any. The release workflow
+/// The bindings that the published crate includes for these features, if any. The release workflow
 /// adds them with bundle-bindings.sh. They fit every 64-bit target.
-fn bundled(root: &Path, backends: &[&str]) -> Option<PathBuf> {
-    if !backends.is_empty()
-        || cfg!(feature = "asserts")
-        || cfg!(feature = "double-precision")
-        || cfg!(feature = "object-layer-u32")
-        || env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap() != "64"
+fn bundled(root: &Path, features: &[&str]) -> Option<PathBuf> {
+    if env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap() != "64"
         || env::var_os("JOLT_PHYSICS_DIR").is_some()
     {
         return None;
     }
-    let features = if cfg!(feature = "debug-renderer") {
-        "debug-renderer"
+    let name = if features.is_empty() {
+        "default".into()
     } else {
-        "default"
+        features.join(",")
     };
-    Some(root.join("bindings").join(features)).filter(|dir| dir.is_dir())
+    Some(root.join("bindings").join(name)).filter(|dir| dir.is_dir())
 }
 
 fn main() {
-    for name in ["JOLT_PHYSICS_DIR", "LIBCLANG_PATH", "VULKAN_SDK"] {
+    for name in ["JOLT_PHYSICS_DIR", "JOLT_BINDINGS_ONLY"] {
         println!("cargo::rerun-if-env-changed={name}");
     }
     // Dependents must use the ABI selected by the unified sys features.
@@ -123,38 +120,37 @@ fn main() {
     let target_features: Vec<_> = target_features.split(',').collect();
     let deterministic = cfg!(feature = "cross-platform-deterministic");
 
-    let mut defines = vec![
-        "NDEBUG",
-        "JPH_OBJECT_STREAM",
-        "JPH_USE_CPU_COMPUTE",
-        if cfg!(feature = "object-layer-u32") {
-            "JPH_OBJECT_LAYER_BITS=32"
-        } else {
-            "JPH_OBJECT_LAYER_BITS=16"
-        },
-    ];
-    let mut backends = Vec::new();
-    for (enabled, define, directory) in [
-        (cfg!(feature = "asserts"), "JPH_ENABLE_ASSERTS", None),
-        (cfg!(feature = "debug-renderer"), "JPH_DEBUG_RENDERER", None),
+    let mut defines = vec!["NDEBUG", "JPH_OBJECT_STREAM", "JPH_USE_CPU_COMPUTE"];
+    // The features that change the bindings.
+    let mut features = Vec::new();
+    for (enabled, feature, define) in [
+        (cfg!(feature = "asserts"), "asserts", "JPH_ENABLE_ASSERTS"),
+        (
+            cfg!(feature = "debug-renderer"),
+            "debug-renderer",
+            "JPH_DEBUG_RENDERER",
+        ),
         (
             cfg!(feature = "double-precision"),
+            "double-precision",
             "JPH_DOUBLE_PRECISION",
-            None,
         ),
-        (deterministic, "JPH_CROSS_PLATFORM_DETERMINISTIC", None),
-        (cfg!(feature = "vulkan"), "JPH_USE_VK", Some("VK")),
         (
-            cfg!(feature = "dx12") && windows,
-            "JPH_USE_DX12",
-            Some("DX12"),
+            cfg!(feature = "object-layer-u32"),
+            "object-layer-u32",
+            "JPH_OBJECT_LAYER_BITS=32",
         ),
-        (cfg!(feature = "metal") && apple, "JPH_USE_MTL", Some("MTL")),
+        (cfg!(feature = "vulkan"), "vulkan", "JPH_USE_VK"),
+        (cfg!(feature = "dx12") && windows, "dx12", "JPH_USE_DX12"),
+        (cfg!(feature = "metal") && apple, "metal", "JPH_USE_MTL"),
     ] {
         if enabled {
+            features.push(feature);
             defines.push(define);
-            backends.extend(directory);
         }
+    }
+    if deterministic {
+        defines.push("JPH_CROSS_PLATFORM_DETERMINISTIC");
     }
     let mut cpu_flags = Vec::new();
     if x86 {
@@ -175,13 +171,14 @@ fn main() {
         }
     }
 
-    if let Some(bindings) = bundled(&root, &backends) {
+    if let Some(bindings) = bundled(&root, &features) {
         println!("cargo::rerun-if-changed={}", bindings.display());
         for name in ["bindings.rs", "bridge.cpp"] {
             // A copy would keep the permissions, and a published crate can be read-only.
             fs::write(out.join(name), fs::read(bindings.join(name)).unwrap()).unwrap();
         }
     } else {
+        println!("cargo::rerun-if-env-changed=LIBCLANG_PATH");
         let mut clang_args = cpu_flags.clone();
         // SIMD types differ between architectures. Parse the headers for the target's.
         let target = env::var("TARGET").unwrap();
@@ -191,8 +188,17 @@ fn main() {
         generate::generate(&source, &out, &defines, &clang_args);
     }
 
+    // Checks, lints and docs don't link Jolt, so they can skip the slow part. Tests and apps can't.
+    if env::var_os("JOLT_BINDINGS_ONLY").is_some() {
+        return;
+    }
+
     let mut files = Vec::new();
-    sources(&source.join("Jolt"), &backends, &mut files);
+    sources(
+        &source.join("Jolt"),
+        features.contains(&"metal"),
+        &mut files,
+    );
     adjust::adjust(&mut files, &out);
     let files = combine(&files, &out);
 
@@ -206,20 +212,15 @@ fn main() {
         .include(&source)
         // The bridge takes the longest, so start with it.
         .file(out.join("bridge.cpp"))
-        .files(files);
-    for define in &defines {
-        let (name, value) = define
-            .split_once('=')
-            .map_or((*define, None), |(name, value)| (name, Some(value)));
-        native.define(name, value);
-    }
-    if cfg!(feature = "vulkan")
-        && let Some(sdk) = env::var_os("VULKAN_SDK")
-    {
-        native.include(Path::new(&sdk).join("include"));
+        .files(files)
+        .flags(defines.iter().map(|define| format!("-D{define}")));
+    if cfg!(feature = "vulkan") {
+        println!("cargo::rerun-if-env-changed=VULKAN_SDK");
+        if let Some(sdk) = env::var_os("VULKAN_SDK") {
+            native.include(Path::new(&sdk).join("include"));
+        }
     }
     // These follow the options in Jolt's CMake files.
-    let fused = defines.contains(&"JPH_USE_FMADD");
     let compiler = native.get_compiler();
     if compiler.is_like_msvc() {
         native.flags([
@@ -229,8 +230,6 @@ fn main() {
             "/GR-",
             "/Gy",
             "/Gw",
-            // The standard library uses noexcept even without exceptions.
-            "/wd4577",
         ]);
         if compiler.is_like_clang_cl() {
             native.flags(&cpu_flags);
@@ -254,7 +253,7 @@ fn main() {
             // GCC notes where its calling convention once changed.
             "-Wno-psabi",
         ]);
-        native.flag(if fused {
+        native.flag(if defines.contains(&"JPH_USE_FMADD") {
             "-ffp-contract=fast"
         } else {
             "-ffp-contract=off"
@@ -270,12 +269,12 @@ fn main() {
     }
     native.compile("Jolt");
 
-    if backends.contains(&"DX12") {
+    if features.contains(&"dx12") {
         for lib in ["dxgi", "d3d12", "d3dcompiler", "dxguid"] {
             println!("cargo::rustc-link-lib={lib}");
         }
     }
-    if backends.contains(&"MTL") {
+    if features.contains(&"metal") {
         for lib in ["Foundation", "Metal", "MetalKit"] {
             println!("cargo::rustc-link-lib=framework={lib}");
         }

@@ -21,6 +21,9 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-26.04
+    env:
+      # Nothing here links Jolt.
+      JOLT_BINDINGS_ONLY: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

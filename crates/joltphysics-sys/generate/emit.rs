@@ -613,7 +613,7 @@ impl<'tu> Generator<'tu> {
             let r = self.ty(t)?;
             match t.get_kind() {
                 T::Record => {
-                    // Template specializations and SIMD records can have no scanned class declaration.
+                    // Template specializations can have no scanned class declaration.
                     self.delete(&r);
                     (
                         r.owned(),

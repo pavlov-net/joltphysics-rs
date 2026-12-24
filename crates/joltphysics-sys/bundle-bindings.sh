@@ -5,6 +5,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 rm -rf bindings
+export JOLT_BINDINGS_ONLY=1
+# Each directory is named after its features, which is how the build script finds it.
 for features in default debug-renderer; do
     out=$(cargo check --locked --package joltphysics-sys --features "${features#default}" \
         --message-format json \

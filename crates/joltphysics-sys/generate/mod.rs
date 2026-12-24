@@ -1,6 +1,6 @@
 //! Generates the C++ bridge and Rust bindings for Jolt.
 
-use clang::{Accessibility, Clang, Entity, EntityKind as K, Index};
+use clang::{Accessibility, Clang, Entity, EntityKind as K, Index, Unsaved};
 use std::{fs, mem::ManuallyDrop, path::Path, process::Command};
 
 fn headers(dir: &Path, names: &mut Vec<String>, root: &Path) {
@@ -74,23 +74,14 @@ pub(crate) fn generate(source: &Path, out: &Path, defines: &[&str], clang_args: 
     fs::write(&input, &includes).unwrap();
     // Linux defines `size_t` and `uint64_t` as the same type, but macOS doesn't. This makes Jolt's
     // `uint64` a type of its own for the parser, so that the bridge can name each as every platform
-    // expects. The standard headers come first because the macro must only change `Core.h`.
-    let distinct = out.join("distinct_uint64.hpp");
-    fs::write(
-        &distinct,
-        "#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <functional>
-#include <sstream>
-using jph_uint64 = unsigned long long;
-namespace std { using ::jph_uint64; }
-#define uint64_t jph_uint64
-#include <Jolt/Core/Core.h>
-#undef uint64_t
-",
-    )
-    .unwrap();
+    // expects.
+    let core = root.join("Core/Core.h");
+    let text = fs::read_to_string(&core).unwrap();
+    let distinct = text.replace(
+        "using uint64 = std::uint64_t;",
+        "using uint64 = unsigned long long;",
+    );
+    assert!(distinct != text, "Review how Core.h defines uint64");
 
     // Dropping `Clang` unloads libclang, and on Windows the process can then crash as it exits.
     let clang = ManuallyDrop::new(
@@ -102,7 +93,6 @@ namespace std { using ::jph_uint64; }
         "-std=c++17".into(),
         format!("-I{}", source.display()),
         "-ferror-limit=0".into(),
-        format!("-include{}", distinct.display()),
         // libc++ uses this attribute to have Clang print `std::basic_istream<char>` as
         // `std::istream`. Replacing it with one that doesn't matter here gives types the same
         // names with every standard library.
@@ -113,7 +103,12 @@ namespace std { using ::jph_uint64; }
         args.extend(["-isysroot".into(), macos_sdk()]);
     }
     args.extend_from_slice(clang_args);
-    let tu = index.parser(input).arguments(&args).parse().unwrap();
+    let tu = index
+        .parser(input)
+        .arguments(&args)
+        .unsaved(&[Unsaved::new(core, distinct)])
+        .parse()
+        .unwrap();
     let errors: Vec<_> = tu
         .get_diagnostics()
         .iter()
