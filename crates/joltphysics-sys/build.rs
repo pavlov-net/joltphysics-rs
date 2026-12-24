@@ -168,6 +168,7 @@ fn main() {
                 cpu_flags.extend(
                     features
                         .iter()
+                        .filter(|f| **f != "fma" || !deterministic)
                         .map(|f| format!("-m{}", if *f == "bmi1" { "bmi" } else { f })),
                 );
             }
@@ -177,7 +178,8 @@ fn main() {
     if let Some(bindings) = bundled(&root, &backends) {
         println!("cargo::rerun-if-changed={}", bindings.display());
         for name in ["bindings.rs", "bridge.cpp"] {
-            fs::copy(bindings.join(name), out.join(name)).unwrap();
+            // A copy would keep the permissions, and a published crate can be read-only.
+            fs::write(out.join(name), fs::read(bindings.join(name)).unwrap()).unwrap();
         }
     } else {
         let mut clang_args = cpu_flags.clone();

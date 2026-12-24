@@ -36,7 +36,7 @@ dx12 = []
 metal = []
 
 [build-dependencies]
-cc = { version = "1.2.0", features = ["parallel"] }
+cc = { version = "1.15.0", features = ["parallel"] }
 clang = { version = "2.1.0", features = ["runtime", "clang_10_0"] }
 
 [lints]
